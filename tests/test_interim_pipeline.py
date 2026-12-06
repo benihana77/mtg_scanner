@@ -1392,6 +1392,50 @@ class TestMTGInterimPipeline(unittest.TestCase):
         self.assertEqual(reserved, {"pid-other": 2})
         self.assertIn("2 already-picked orders not held", status)
 
+    def test_23b_sheet_records_its_deduction_and_reprints_from_the_ledger(self):
+        """The TUI's [3] deducts as the sheet is built and says so; a lost sheet is reprinted from the ledger."""
+        self.ingest_order_stock()
+        order1 = {"id": "o-1", "label": "L-1", "items": [(2, "Other Card", "TORD", "40", "NF", "pid-other")]}
+        order2 = {"id": "o-2", "label": "L-2", "items": [(1, "Emblem Card", "TORD", "23", "FO", "pid-fo"),
+                                                         (1, "Missing Card", "TORD", "99", "NF", "pid-missing")]}
+        stock = lambda: db.get_total_quantities_by_product_ids(["pid-nf", "pid-fo", "pid-other"])
+
+        def call(fn, orders, **kwargs):
+            with patch.object(manapool_client, "is_configured", return_value=True), \
+                 patch("requests.request", side_effect=fake_orders_api(orders)):
+                return fn(output_dir=self.test_dir, **kwargs)
+
+        preview = call(pull_list_optimizer.process_pick_routine, [order1], source_type="api")
+        with open(preview["sheet_path"], encoding="utf-8") as f:
+            self.assertIn("NOT deducted (preview only)", f.read())
+
+        built = call(pull_list_optimizer.process_pick_routine, [order1, order2], source_type="api", commit=True)
+        self.assertEqual(sorted(built["orders_deducted"]), ["L-1", "L-2"])
+        self.assertEqual(stock(), {"pid-nf": 3, "pid-fo": 0, "pid-other": 0})
+        self.assertNotEqual(built["sheet_path"], preview["sheet_path"])  # same day, no overwrite
+        with open(built["sheet_path"], encoding="utf-8") as f:
+            self.assertIn("Deducted from inventory when this sheet was built; 2 orders recorded", f.read())
+
+        # Sheet lost: nothing left to pick, so the reprint comes from the ledger at today's location.
+        with db.get_db_cursor() as cur:
+            cur.execute("UPDATE inventory SET box_label = 'MovedBox' WHERE manapool_product_id = 'pid-other';")
+        empty = call(pull_list_optimizer.process_pick_routine, [order1, order2], source_type="api", commit=True)
+        self.assertEqual(empty["status"], "empty")
+        self.assertEqual(sorted(o["order_label"] for o in empty["already_picked"]), ["L-1", "L-2"])
+        rep = call(pull_list_optimizer.reprint_routine, [order1, order2])
+        self.assertEqual(rep["status"], "success")
+        self.assertEqual((rep["total_cards"], rep["unallocated_count"]), (3, 1))
+        self.assertEqual(stock(), {"pid-nf": 3, "pid-fo": 0, "pid-other": 0})  # reprint deducts nothing
+        with open(rep["sheet_path"], encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("PICK SHEET REPRINT (ALREADY DEDUCTED)", text)
+        self.assertIn("this reprint changes nothing", text)
+        self.assertIn("MovedBox", text)
+        self.assertIn("Missing Card", text)
+
+        # Shipped orders are no longer waiting: nothing to reprint.
+        self.assertEqual(call(pull_list_optimizer.reprint_routine, [])["status"], "empty")
+
     def test_24_missing_ledger_table_refuses_live_deduction(self):
         """Without picked_orders a live dry run still works (with a warning) but deducting is refused."""
         self.ingest_order_stock()
