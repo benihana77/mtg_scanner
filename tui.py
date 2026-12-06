@@ -5,11 +5,11 @@ Provides an interactive console dashboard for:
 N. Building an intake sheet for one set from ManaPool's catalog, counting it, and ingesting it.
 1. Ingesting ManaPool Set CSV batches (with alphabetical sorting and index numbering).
 2. Pushing inventory updates directly to the ManaPool API (or generating upload CSVs).
-3. Pulling live orders from ManaPool and generating optimized pick traversal sheets.
+3. Pulling live orders from ManaPool, generating optimized pick traversal sheets and deducting their stock.
 4. Processing local picklist CSV files.
 5. Browsing physical inventory breakdown (Boxes, Sets, Sections, Index ranges).
 6. Moving a whole set (every section), or every TOKENS chunk, to another box (Box Shuffle when space runs out).
-7. Connection diagnostics.
+7. Connection diagnostics and the stock check (database vs ManaPool quantities).
 8. Refreshing the local Scryfall mirror (scryfall_cards).
 9. Pulling cards for a personal collection / deck (search, decklist, ManaPool sync).
 R. Repricing listings from ManaPool market data (preview, review, push).
@@ -31,6 +31,7 @@ from station import mode
 from station import pull_list_optimizer
 from station import repricer
 from station import scryfall_mirror
+from station import stock_check
 
 
 def prompt_input(stdscr, prompt_text: str, default_val: str = "") -> str:
@@ -133,6 +134,13 @@ def draw_header(stdscr, status_msg: str = "Ready") -> None:
 
     status_line = f" {'DEV MODE' if dev else 'LIVE'} | DB: {db_name} | ManaPool: {api_status} | {stats_str}"
     stdscr.addstr(1, 0, status_line[: max_x - 1], curses.color_pair(4))
+
+    # Latest stock check (database vs ManaPool quantities), saved nightly by cron
+    try:
+        check_str, level = stock_check.header_line(stock_check.load_latest())
+    except Exception:
+        check_str, level = "Stock check: last report unreadable; run [7] Diagnostics", "alert"
+    stdscr.addstr(2, 0, f" {check_str}"[: max_x - 1], curses.color_pair({"ok": 4, "warn": 3, "alert": 5}[level]))
 
     # Bottom status bar
     stdscr.addstr(max_y - 1, 0, f" Status: {status_msg}"[: max_x - 1], curses.color_pair(3))
@@ -466,10 +474,11 @@ def action_relocate_box(stdscr) -> None:
 
 
 def action_run_picklist(stdscr, use_api: bool = False) -> None:
-    """Builds the optimized pick sheet, shows its orders, then optionally deducts exactly those picks.
+    """Builds the optimized pick sheet and shows its orders.
 
-    Live API orders already deducted (in the picked_orders ledger) are left off the sheet and
-    listed; each order is deducted at most once. Picklist CSVs are not ledgered.
+    Live API orders are deducted as the sheet is built, at most once each (picked_orders
+    ledger); orders deducted earlier are left off the sheet, and their sheet can be reprinted.
+    A picklist CSV is deducted only when confirmed after pulling, and is not ledgered.
     """
     stdscr.clear()
     mode_label = "ManaPool Live API" if use_api else "Local Picklist CSV"
@@ -490,31 +499,39 @@ def action_run_picklist(stdscr, use_api: bool = False) -> None:
         "Fetching orders waiting to ship..." if use_api else "Reading picklist...",
         "Resolving order lines against PostgreSQL inventory...",
         "Sorting pick sequence: Box -> Set -> Section -> Index (tokens: Box -> Section -> Index)...",
-    ], wait_key=False)
+    ] + (["Deducting the sheet's orders from inventory (each order once)..."] if use_api else []), wait_key=False)
 
     try:
         res = pull_list_optimizer.process_pick_routine(
             source_type="api" if use_api else "csv",
             csv_file=csv_path,
-            commit=False,
+            commit=use_api,
         )
     except Exception as e:
-        show_message_box(stdscr, "Pick Error", [f"Error processing picklist: {e}"])
+        show_message_box(stdscr, "Pick Error", [f"Error processing picklist: {e}",
+                                                "Run this again: orders already deducted can be reprinted there."])
         return
 
     picked_lines = [f"  {o['order_label']} (deducted {o['picked_at']:%Y-%m-%d %H:%M})" for o in res.get("already_picked", [])]
     if picked_lines:
-        picked_lines.insert(0, "Already picked and deducted, left off this sheet (ship, then mark shipped):")
+        picked_lines.insert(0, "Deducted earlier, not shipped yet, left off this sheet:")
     note_lines = [f"[!] {n}" for n in res.get("notes", [])]
 
     if res.get("status") != "success":
         show_paged_message(stdscr, "Pick Notice", [res.get("message", "No orders to fulfill.")] + picked_lines + note_lines)
+        offer_reprint(stdscr, res)
         return
 
     lines = [
         f"Total Cards to Pull: {res['total_cards']} across {res['total_allocated']} pick steps.",
         f"Printable Pick Sheet: {res['sheet_path']}",
     ]
+    if res["committed"]:
+        lines.append(f"Deducted from inventory: {res['committed_count']} records; orders recorded once.")
+        if res["orders_skipped"]:
+            lines.append(f"Skipped, already deducted by another run: {', '.join(res['orders_skipped'])}")
+    elif use_api:
+        lines.append("Nothing deducted: no card on this sheet is in stock.")
     if res["orders"]:
         lines.append("Orders on this sheet:")
         lines += [f"  {o['key']}  {o['order_label']}: {o['cards']} cards" + (f", {o['missing']} MISSING" if o["missing"] else "")
@@ -522,32 +539,48 @@ def action_run_picklist(stdscr, use_api: bool = False) -> None:
     if res["unallocated_count"] > 0:
         lines.append(f"WARNING: {res['unallocated_count']} items were NOT in stock or partially missing!")
     lines += picked_lines + note_lines
+    if use_api:
+        lines.append("Next: pull, pack, ship and mark shipped on ManaPool. Nothing to confirm here.")
     show_paged_message(stdscr, "Pick Sheet Ready", lines)
-
-    if not res["allocated_items"] or (use_api and not res["ledgered"]):
+    if use_api:
+        offer_reprint(stdscr, res)
         return
-    if prompt_input(stdscr, "Pulled these cards? Deduct them from inventory now (once per order)? (y/n)", "n").lower() != "y":
+
+    if not res["allocated_items"]:
+        return
+    if prompt_input(stdscr, "Pulled these cards? Deduct them from inventory now? (y/n)", "n").lower() != "y":
         show_message_box(stdscr, "Not Deducted", ["Inventory unchanged. Pull the cards, then run this again to deduct."])
         return
-    labels = None
-    if len(res["orders"]) > 1:
-        only = prompt_input(stdscr, "Only these orders, letters or labels, comma-separated (empty = all shown)", "")
-        labels = [x.strip() for x in only.split(",") if x.strip()] or None
-
     try:
-        res = pull_list_optimizer.commit_sheet(res, labels)
+        res = pull_list_optimizer.commit_sheet(res)
     except Exception as e:
         show_message_box(stdscr, "Deduction Error", [f"Nothing deducted: {e}"])
         return
-    lines = [f"Inventory Deducted: {res['committed_count']} records updated in DB."]
-    if res["orders_deducted"]:
-        lines.append(f"Recorded as picked: {', '.join(res['orders_deducted'])}")
-    if res["orders_skipped"]:
-        lines.append(f"Skipped, already picked: {', '.join(res['orders_skipped'])}")
-    if res["source"] == "csv":
-        lines.append("[!] Picklist CSV: not recorded in the order ledger.")
-    lines.append("Next: ship, mark shipped on ManaPool, then check: python -m station.audit push (dry run).")
-    show_message_box(stdscr, "Deducted", lines)
+    show_message_box(stdscr, "Deducted", [f"Inventory Deducted: {res['committed_count']} records updated in DB.",
+                                          "[!] Picklist CSV: not recorded in the order ledger."])
+
+
+def offer_reprint(stdscr, res: Dict[str, Any]) -> None:
+    """Offers to reprint the sheet of orders deducted earlier and still waiting to ship."""
+    picked = res.get("already_picked") or []
+    if not picked:
+        return
+    if prompt_input(stdscr, f"Reprint the sheet for the {len(picked)} order(s) deducted earlier? (y/n)", "n").lower() != "y":
+        return
+    try:
+        rep = pull_list_optimizer.reprint_routine()
+    except Exception as e:
+        show_message_box(stdscr, "Reprint Error", [f"Error: {e}"])
+        return
+    if rep["status"] != "success":
+        show_message_box(stdscr, "Reprint", [rep["message"]])
+        return
+    lines = [f"Reprinted Pick Sheet: {rep['sheet_path']}",
+             f"{rep['total_cards']} cards across {rep['total_allocated']} pick steps; already deducted, nothing changed.",
+             "Orders on this sheet:"]
+    lines += [f"  {o['key']}  {o['order_label']}: {o['cards']} cards" for o in rep["orders"]]
+    lines += [f"[!] {n}" for n in rep.get("notes", [])]
+    show_paged_message(stdscr, "Sheet Reprinted", lines)
 
 
 def action_browse_inventory(stdscr) -> None:
@@ -609,7 +642,7 @@ def action_browse_inventory(stdscr) -> None:
 
 
 def action_diagnostics(stdscr) -> None:
-    """Runs diagnostics on PostgreSQL database and ManaPool API connections."""
+    """Runs diagnostics on PostgreSQL database and ManaPool API connections, then the stock check."""
     stdscr.clear()
     draw_header(stdscr, "Diagnostics & Configuration")
     stdscr.addstr(3, 2, "=== SYSTEM DIAGNOSTICS ===", curses.A_BOLD)
@@ -641,6 +674,16 @@ def action_diagnostics(stdscr) -> None:
         lines.append("  MANAPOOL_API_TOKEN=mpat_your_token_here")
 
     show_message_box(stdscr, "Diagnostics", lines)
+
+    if not manapool_client.is_configured():
+        return
+    show_message_box(stdscr, "Stock Check", ["Comparing every product with ManaPool (reads only)..."], wait_key=False)
+    try:
+        report = stock_check.run()
+    except Exception as e:
+        show_message_box(stdscr, "Stock Check", [f"Stock check FAILED: {e}"])
+        return
+    show_paged_message(stdscr, "Stock Check", stock_check.summary_lines(report))
 
 
 def action_refresh_mirror(stdscr) -> None:
@@ -841,11 +884,11 @@ def main_loop(stdscr) -> None:
         ("N", "New Intake Sheet (count a set, then ingest)", action_intake_sheet),
         ("1", "Ingest ManaPool Set CSV Batch (Sort & Assign Physical Indices)", action_ingest_batch),
         ("2", "Push Inventory Batch to ManaPool Storefront (API Sync)", action_ingest_batch),  # ingest offers the push
-        ("3", "Pull Live Orders & Generate Pick Sheet (ManaPool API)", lambda s: action_run_picklist(s, use_api=True)),
+        ("3", "Live Orders: Build Pick Sheet & Deduct Stock (ManaPool API)", lambda s: action_run_picklist(s, use_api=True)),
         ("4", "Process Local Order Picklist CSV (e.g. picklist-*.csv)", lambda s: action_run_picklist(s, use_api=False)),
         ("5", "Browse Physical Inventory (Boxes, Sets, Sections)", action_browse_inventory),
         ("6", "Relocate Set to Another Box (Box Shuffle when space runs out)", action_relocate_box),
-        ("7", "Run System Diagnostics & Connection Check", action_diagnostics),
+        ("7", "Run System Diagnostics & Stock Check (database vs ManaPool)", action_diagnostics),
         ("8", "Refresh Local Scryfall Mirror (Default Cards bulk file)", action_refresh_mirror),
         ("9", "Pull Cards for Personal Collection / Deck (search or decklist)", action_personal_pull),
         ("R", "Reprice Listings from ManaPool Market Data (preview / review / push)", action_reprice),

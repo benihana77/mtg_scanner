@@ -57,6 +57,22 @@ class TestPickSheet(unittest.TestCase):
         self.assertIn("FOIL", rows[1])
         self.assertIn("Sakashima of a Thousand", rows[1])  # cut to fit, not wrapped
 
+    def test_stock_line_and_no_overwrite(self):
+        first = plo.generate_pick_sheet_file(self.allocated, [], output_dir=self.out, stock_line="Deducted at build")
+        second = plo.generate_pick_sheet_file(self.allocated, [], output_dir=self.out)
+        self.assertNotEqual(first, second)
+        with open(first, encoding="utf-8") as f:
+            self.assertIn(" Stock:   Deducted at build", f.read())
+        with open(second, encoding="utf-8") as f:
+            self.assertNotIn("Stock:", f.read())
+
+    def test_stock_line_says_whether_deducted(self):
+        res = {"source": "api", "committed": True, "orders_deducted": ["A", "B"], "orders_skipped": ["C"]}
+        self.assertIn("2 orders recorded (already deducted by another run: C)", plo._stock_line(res, True))
+        self.assertEqual(plo._stock_line({**res, "committed": False}, False), "NOT deducted (preview only)")
+        self.assertIn("Nothing deducted", plo._stock_line({**res, "committed": False}, True))
+        self.assertIsNone(plo._stock_line({**res, "source": "csv", "committed": False}, False))
+
     def test_picklist_csv_sheet_has_no_order_column(self):
         text = self.sheet(orders=False)
         self.assertNotIn("Ord", text)

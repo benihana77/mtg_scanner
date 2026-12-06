@@ -19,6 +19,7 @@ mtg_scanner/
 │   ├── intake_sheet.py    #   Intake sheets: one set's ManaPool catalog CSV, priced, to count
 │   ├── csv_pipeline.py    #   Intake, relocation, inventory listing
 │   ├── pull_list_optimizer.py, collection_pull.py  # Order picking, personal pulls
+│   ├── stock_check.py                              # Nightly check: database vs ManaPool quantities
 │   ├── repricer.py, audit.py                       # Pricing, physical audits
 │   └── import_live_inventory.py                    # Full rebuild from a ManaPool export (rare)
 ├── tools/                 # Occasional reports, dev_db.py (dev database copy): python -m tools.<module>
@@ -79,10 +80,12 @@ Run every command from the repository root.
    - Ingests ManaPool picklists either from **live ManaPool API** (`GET /seller/orders?needs_shipping=true`, every page) or local CSV exports (`picklist-*.csv`). Only line items are read from an order; buyer details are never stored or printed.
    - Resolves order lines through the Scryfall mirror (same rules as intake), matching foil to foil, and physical coordinates: `Box -> Set -> Section -> Index` (token chunks: `Box -> Section -> Index`).
    - **Zero-Backtracking Path Optimization**: Sorts the picking sequence sequentially along the warehouse walking route.
-   - Generates printable pick sheets (`exports/pick_sheet_*.txt`) with `[ ]` checkboxes for clipboard picking. Every line fits 80 characters, so each pick prints on one line: orders are shown by a short letter (`A`, `B`, ...) listed with its full order label in the header, and long card names are cut to fit.
-   - Supports stock deduction (`--commit`) directly updating PostgreSQL.
-   - **Each live order is deducted once.** A deduction records the order in the `picked_orders` ledger in the same transaction. Recorded orders are left off later sheets (listed as "already picked") and are never deducted again, even from a sheet printed before the first deduction.
-   - Picklist CSVs have no ManaPool order IDs, so their deductions are **not** recorded: deducting the same CSV twice, or deducting its orders again with the API pick, removes the stock twice. Use the API pick for live orders.
+   - Generates printable pick sheets (`exports/pick_sheet_<date>_<time>.txt`, so a second sheet the same day never replaces the first) with `[ ]` checkboxes for clipboard picking. Every line fits 80 characters, so each pick prints on one line: orders are shown by a short letter (`A`, `B`, ...) listed with its full order label in the header, and long card names are cut to fit. The header's `Stock:` line says whether the sheet's picks were deducted.
+   - **Live orders are deducted when their sheet is built.** ManaPool already took the sold copies off the listing at the sale, so the database follows right away and nothing needs confirming after pulling and packing. The deduction happens first and the sheet is written only after it succeeds. `--preview` builds a sheet without deducting (marked "NOT deducted").
+   - **Each live order is deducted once.** A deduction records the order in the `picked_orders` ledger in the same transaction. Recorded orders are left off later sheets (listed as "already picked") and are never deducted again.
+   - **Reprint.** A lost sheet is rebuilt from the ledger for deducted orders still waiting to ship (`--reprint`, or TUI [3] offers it when it lists already-picked orders). Each pick is shown where its row is now; nothing is deducted again.
+   - Picklist CSVs have no ManaPool order IDs: they are deducted only when confirmed after pulling (`--commit`, or `y` in TUI [4]) and are **not** recorded, so deducting the same CSV twice, or deducting its orders again with the API pick, removes the stock twice. Use the API pick for live orders.
+   - **Stock check (`station/stock_check.py`).** Compares every product's database total with its live ManaPool quantity, allowing for orders still waiting for a pick sheet. Anything else is drift: a sale shipped without its sheet being built (database higher), or a cancelled order or a quantity changed on ManaPool (ManaPool higher). Reads only. Runs nightly from cron and on TUI [7]; the latest result (`exports/stock_check.json`) is shown on the TUI header's second line, in red when anything differs or the check failed, and in yellow when it has not run for 36 hours.
 
 6. **ManaPool API v1 Integration (`station/manapool_client.py`)**:
    - `python -m station.manapool_client` checks credentials with a read-only `GET /account`.
@@ -241,9 +244,10 @@ python -m station.repricer snapshot          # record today's price history (nig
 python -m station.repricer pin --set CMR --number 123 [--foil] [--price 2.50]
 ```
 
-Nightly price history (crontab):
+Nightly jobs (crontab): price history, then the stock check (reads only):
 ```
 0 3 * * * cd /home/bbrown/mtg_scanner && venv/bin/python -m station.repricer snapshot >> exports/snapshot.log 2>&1
+10 3 * * * cd /home/bbrown/mtg_scanner && venv/bin/python -m station.stock_check >> exports/stock_check.log 2>&1
 ```
 
 ### Physical Audit
@@ -263,12 +267,17 @@ python -m station.csv_pipeline list --box M1
 
 ### Run Order Fulfillment Picklist
 ```bash
-# Pick sheet for every live order waiting to ship (no stock deduction)
+# Pick sheet for every live order waiting to ship; deducts them as it is built
+# (recorded in picked_orders; already-picked orders are skipped)
 python -m station.pull_list_optimizer --api
+python -m station.pull_list_optimizer --api --order 750676-2640391   # only this order (repeatable)
+python -m station.pull_list_optimizer --api --preview                # look only: nothing deducted
 
-# Deduct live orders once pulled (recorded in picked_orders; already-picked orders are skipped)
-python -m station.pull_list_optimizer --api --commit
-python -m station.pull_list_optimizer --api --commit --order 750676-2640391   # only this order (repeatable)
+# Lost sheet: reprint deducted orders still waiting to ship (deducts nothing)
+python -m station.pull_list_optimizer --reprint
+
+# Database vs ManaPool quantities (reads only; nightly from cron)
+python -m station.stock_check
 
 # Picklist CSV (not recorded in the order ledger: deduct a CSV only once)
 python -m station.pull_list_optimizer picklist-<date>.csv
@@ -276,15 +285,14 @@ python -m station.pull_list_optimizer picklist-<date>.csv --commit
 ```
 
 ### Fulfilling an Order
-ManaPool lowers the live quantity as soon as an order is placed. The database keeps counting the copy until it is picked and deducted. Until then, anything that pushes database totals would list the sold copy again.
+ManaPool lowers the live quantity as soon as an order is placed. The database follows when the order's pick sheet is built. Until then, anything that pushes database totals would list the sold copy again.
 
-1. **Pick sheet.** TUI [3] (or `python -m station.pull_list_optimizer --api`) and answer `n` to deducting. Print `exports/pick_sheet_<date>.txt`. Orders already deducted are listed as "already picked", not as picks. Lines marked missing are not in stock: find the card or cancel that item on ManaPool.
-2. **Pull.** Walk the sheet and tick each card off.
-3. **Deduct once.** Run TUI [3] again and answer `y`. It deducts exactly the orders it just showed. When it lists more than one order, give the letters (from the sheet) or labels of the orders you actually pulled, or leave it empty for all. CLI: `--api --commit [--order <label>]`. Each order is recorded in `picked_orders`; later runs skip it.
-4. **Mark shipped on ManaPool.** Once marked shipped, the order leaves the `needs_shipping` list.
-5. **Check:** `python -m station.audit push`. Run it as a dry run, without `--send`. The products you just deducted should not be listed as differing. While other orders are still unpicked, their products show the database one copy higher than ManaPool. That is expected, so don't `--send` until those orders are picked too.
+1. **Pick sheet.** TUI [3] (or `python -m station.pull_list_optimizer --api`). It deducts the sheet's orders as it builds the sheet; there is nothing to confirm afterwards. Print `exports/pick_sheet_<date>_<time>.txt`. Orders deducted earlier are listed as "already picked", not as picks; if that sheet was lost, answer `y` when [3] offers to reprint it. Lines marked missing are not in stock: find the card or cancel that item on ManaPool (the missing lines were not deducted).
+2. **Pull and pack.** Walk the sheet and tick each card off.
+3. **Ship and mark shipped on ManaPool.** Once marked shipped, the order leaves the `needs_shipping` list.
+4. **Check (automatic).** The nightly stock check confirms the database still matches ManaPool; the TUI header turns red if not, and [7] lists the products. If an order is cancelled after its sheet was built, put the card back and count it with the physical audit (`python -m station.audit generate`, then `apply`); until then the check shows it as ManaPool higher.
 
-The ledger table is created by `python -m station.db`. Until it exists, [3] still builds sheets but refuses to deduct live orders.
+The ledger table is created by `python -m station.db`. Until it exists, [3] refuses live orders; `--api --preview` still builds a sheet, marked "NOT deducted".
 
 ---
 

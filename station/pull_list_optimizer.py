@@ -6,9 +6,12 @@ sorts the pick sequence to eliminate warehouse backtracking,
 generates clipboard-ready printable pick sheets with [ ] checkboxes,
 and decrements inventory upon fulfillment.
 
-Live API orders are deducted at most once: each deducted order is recorded in the
+Live API orders are deducted when their sheet is built (ManaPool already took the sold
+copies off the listing at the sale, so the database follows right away and no step after
+pulling and packing is needed). Each order is deducted at most once: it is recorded in the
 `picked_orders` ledger in the same transaction, and recorded orders are left off later
-sheets and deductions. Picklist CSVs carry no order IDs and are not recorded.
+sheets and deductions. A lost sheet is reprinted from the ledger (`reprint_routine`) for
+orders still waiting to ship. Picklist CSVs carry no order IDs and are not recorded.
 """
 
 import argparse
@@ -218,31 +221,34 @@ def resolve_and_optimize_picks(
                 "missing_qty": qty_remaining,
             })
 
-    # Sort allocated picks strictly by physical warehouse hierarchy:
-    # 1. Box: Natural numerical order (M1 -> M2 ... -> M19)
-    # 2. Set: Alphabetical set code (e.g. BRO, FEM, MID, NEO); token chunks use 'TOKENS'
-    #    so a TOKEN-n chunk is walked straight down its index across its many sets
-    # 3. Section: Natural section order (Sec-1 -> Sec-2 -> Sec-3)
-    # 4. Card Name / Index: Alphabetical by card name / sequential index in that section
-    def pick_traversal_key(x: Dict[str, Any]):
-        box = x.get("box_label", "")
-        m_box = re.search(r"(\d+)", box)
-        box_num = int(m_box.group(1)) if m_box else 999
-
-        sec = x.get("section_label", "")
-        set_code = db.TOKENS_SET if sec.upper().startswith("TOKEN") else (x.get("set_code") or "").upper()
-
-        m_sec = re.search(r"(\d+)", sec)
-        sec_num = int(m_sec.group(1)) if m_sec else 999
-
-        card_name = (x.get("name") or "").lower()
-        index_num = x.get("index_num", 0)
-
-        return (box_num, box, set_code, sec_num, sec, index_num, card_name)
-
     allocated.sort(key=pick_traversal_key)
 
     return allocated, unallocated
+
+
+def pick_traversal_key(x: Dict[str, Any]) -> Tuple[Any, ...]:
+    """Sort key for picks, strictly by physical warehouse hierarchy:
+
+    1. Box: Natural numerical order (M1 -> M2 ... -> M19)
+    2. Set: Alphabetical set code (e.g. BRO, FEM, MID, NEO); token chunks use 'TOKENS'
+       so a TOKEN-n chunk is walked straight down its index across its many sets
+    3. Section: Natural section order (Sec-1 -> Sec-2 -> Sec-3)
+    4. Card Name / Index: Alphabetical by card name / sequential index in that section
+    """
+    box = x.get("box_label", "")
+    m_box = re.search(r"(\d+)", box)
+    box_num = int(m_box.group(1)) if m_box else 999
+
+    sec = x.get("section_label", "")
+    set_code = db.TOKENS_SET if sec.upper().startswith("TOKEN") else (x.get("set_code") or "").upper()
+
+    m_sec = re.search(r"(\d+)", sec)
+    sec_num = int(m_sec.group(1)) if m_sec else 999
+
+    card_name = (x.get("name") or "").lower()
+    index_num = x.get("index_num", 0)
+
+    return (box_num, box, set_code, sec_num, sec, index_num, card_name)
 
 
 def generate_pick_sheet_file(
@@ -253,11 +259,15 @@ def generate_pick_sheet_file(
     already_picked: Optional[List[Dict[str, Any]]] = None,
     notes: Optional[List[str]] = None,
     orders: Optional[List[Dict[str, Any]]] = None,
+    stock_line: Optional[str] = None,
+    title: str = "MANAPOOL FULFILLMENT PICK SHEET",
+    name: str = "pick_sheet",
 ) -> str:
     """Exports a printable pick sheet with [ ] checkboxes, at most SHEET_WIDTH characters wide.
 
     Each order is shown by its short key (A, B, ...) with a key-to-label list in the header,
-    so rows fit one printed line; card names are cut to the room that is left.
+    so rows fit one printed line; card names are cut to the room that is left. The file name
+    carries the time, so a second sheet on the same day never replaces the first.
 
     Args:
         allocated (List[Dict[str, Any]]): Sorted allocated picks.
@@ -269,14 +279,20 @@ def generate_pick_sheet_file(
         notes (Optional[List[str]]): Warnings printed under the header.
         orders (Optional[List[Dict[str, Any]]]): `summarize_orders` output (live API orders).
             None or empty leaves out the order column (picklist CSV lines have no real orders).
+        stock_line (Optional[str]): Whether the sheet's stock was deducted, shown in the header.
+        title (str): Heading of the sheet.
+        name (str): File name prefix.
 
     Returns:
         str: Absolute path to the generated pick sheet.
     """
     os.makedirs(output_dir, exist_ok=True)
-    today_str = datetime.date.today().isoformat()
-    filename = f"pick_sheet_{today_str}.txt"
-    filepath = os.path.join(output_dir, filename)
+    now = datetime.datetime.now()
+    filepath = os.path.join(output_dir, f"{name}_{now:%Y-%m-%d_%H%M%S}.txt")
+    n = 1
+    while os.path.exists(filepath):  # two sheets within one second
+        n += 1
+        filepath = os.path.join(output_dir, f"{name}_{now:%Y-%m-%d_%H%M%S}_{n}.txt")
 
     total_cards = sum(p["qty_to_pull"] for p in allocated)
     keys = {o["order_label"]: o["key"] for o in orders or []}
@@ -284,13 +300,15 @@ def generate_pick_sheet_file(
 
     lines = [
         rule,
-        "MANAPOOL FULFILLMENT PICK SHEET".center(SHEET_WIDTH).rstrip(),
+        title.center(SHEET_WIDTH).rstrip(),
         rule,
-        f" Date:    {today_str}",
+        f" Date:    {now:%Y-%m-%d %H:%M}",
         f" Source:  {source_label}",
         f" Total:   {total_cards} cards to pull across {len(allocated)} pick steps",
         " Path:    Box > Set > Section > Index (token chunks: Box > Section > Index)",
     ]
+    if stock_line:
+        lines += textwrap.wrap(stock_line, SHEET_WIDTH, initial_indent=" Stock:   ", subsequent_indent=" " * 10)
     if mode.current_mode() == mode.DEV:
         lines[1:1] = [DEV_SHEET_WARNING.center(SHEET_WIDTH).rstrip()]
     key_width = max((len(k) for k in keys.values()), default=0)
@@ -326,7 +344,7 @@ def generate_pick_sheet_file(
         )
 
     if already_picked:
-        lines += ["", rule, " ALREADY PICKED: deducted earlier, not on this sheet (ship, then mark shipped)", rule]
+        lines += ["", rule, " ALREADY PICKED: deducted earlier, not on this sheet (lost? reprint from [3])", rule]
         lines += _text_table(
             ["Order", "Deducted at"],
             [[o["order_label"], f"{o['picked_at']:%Y-%m-%d %H:%M}"] for o in already_picked],
@@ -388,6 +406,56 @@ def picked_orders(order_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
     with db.get_db_cursor(commit=False) as cur:
         cur.execute("SELECT order_id, order_label, picked_at FROM picked_orders WHERE order_id = ANY(%s);", (ids,))
         return {r["order_id"]: {"order_label": r["order_label"], "picked_at": r["picked_at"]} for r in cur.fetchall()}
+
+
+def picks_from_ledger(order_ids: Iterable[str]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Rebuilds the picks and missing lines of already-deducted orders from the ledger.
+
+    Each pick is placed at its inventory row's current location (a set moved to another box
+    since is walked where it is now); a row that no longer exists keeps the location recorded
+    when it was deducted.
+
+    Args:
+        order_ids (Iterable[str]): ManaPool order UUIDs in the `picked_orders` ledger.
+
+    Returns:
+        Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]: (picks in walk order, missing lines),
+            shaped like `resolve_and_optimize_picks` output, each with 'picked_at'.
+    """
+    ids = sorted({str(o) for o in order_ids if o})
+    if not ids:
+        return [], []
+    with db.get_db_cursor(commit=False) as cur:
+        cur.execute("SELECT order_id, order_label, picked_at, lines, missing FROM picked_orders "
+                    "WHERE order_id = ANY(%s) ORDER BY picked_at, order_label;", (ids,))
+        entries = [dict(r) for r in cur.fetchall()]
+        inv_ids = sorted({line["inventory_id"] for e in entries for line in e["lines"]})
+        cur.execute("SELECT inventory_id, box_label, section_label, index_num FROM inventory "
+                    "WHERE inventory_id = ANY(%s);", (inv_ids,))
+        where = {r["inventory_id"]: dict(r) for r in cur.fetchall()}
+
+    picks: List[Dict[str, Any]] = []
+    missing: List[Dict[str, Any]] = []
+    for e in entries:
+        order = {"order_id": e["order_id"], "order_label": e["order_label"], "picked_at": e["picked_at"]}
+        for line in e["lines"]:
+            loc = where.get(line["inventory_id"])
+            if loc is None:  # recorded as "M5 Sec-2 #022"
+                m = re.match(r"^(.*) (\S+) #(\d+)$", line.get("location") or "")
+                loc = ({"box_label": m.group(1), "section_label": m.group(2), "index_num": int(m.group(3))} if m
+                       else {"box_label": "?", "section_label": "?", "index_num": 0})
+            picks.append({
+                "inventory_id": line["inventory_id"], "box_label": loc["box_label"],
+                "section_label": loc["section_label"], "index_num": loc["index_num"],
+                "name": line["name"], "set_code": (line["set"] or "").upper(), "collector_number": line["number"],
+                "is_foil": bool(line["foil"]), "qty_to_pull": line["qty"], "manapool_product_id": line.get("product_id"),
+                **order,
+            })
+        for m in e["missing"]:
+            missing.append({"Description": m["name"], "Set": m["set"], "Number": m["number"],
+                            "is_foil": bool(m["foil"]), "missing_qty": m["missing_qty"], **order})
+    picks.sort(key=pick_traversal_key)
+    return picks, missing
 
 
 def commit_pick_deductions(
@@ -534,7 +602,8 @@ def process_pick_routine(
     Args:
         source_type (str): 'csv' or 'api'.
         csv_file (Optional[str]): Path to picklist CSV if source_type == 'csv'.
-        commit (bool): If True, decrements stock in PostgreSQL (and records API orders).
+        commit (bool): If True, decrements stock in PostgreSQL (and records API orders) before
+            the sheet is written; the sheet's header says whether it was deducted.
         output_dir (str): Folder for pick sheet output.
         order_labels (Optional[Iterable[str]]): Only these orders (label or order ID); None = all.
 
@@ -585,16 +654,6 @@ def process_pick_routine(
     allocated, unallocated = resolve_and_optimize_picks(pick_items)
     orders = summarize_orders(allocated, unallocated) if source_type == "api" else []
 
-    sheet_path = generate_pick_sheet_file(
-        allocated=allocated,
-        unallocated=unallocated,
-        output_dir=output_dir,
-        source_label=source_label,
-        already_picked=already_picked,
-        notes=notes,
-        orders=orders,
-    )
-
     res: Dict[str, Any] = {
         "status": "success",
         "source": source_type,
@@ -608,32 +667,123 @@ def process_pick_routine(
         "already_picked": already_picked,
         "ledgered": ledgered,
         "notes": notes,
-        "sheet_path": sheet_path,
+        "sheet_path": None,
         "committed": False,
         "committed_count": 0,
         "orders_deducted": [],
         "orders_skipped": [],
     }
+    # Deduct first, so a sheet exists only once its stock is off the database.
     if commit and allocated:
         commit_sheet(res)
+    res["sheet_path"] = generate_pick_sheet_file(
+        allocated=allocated,
+        unallocated=unallocated,
+        output_dir=output_dir,
+        source_label=source_label,
+        already_picked=already_picked,
+        notes=notes,
+        orders=orders,
+        stock_line=_stock_line(res, commit),
+    )
     return res
+
+
+def _stock_line(res: Dict[str, Any], commit: bool) -> Optional[str]:
+    """The sheet's 'Stock:' header line: whether its picks were deducted (None for an undeducted CSV)."""
+    if res["committed"]:
+        if res["source"] != "api":
+            return "Deducted from inventory when this sheet was built (picklist CSV: not in the order ledger)"
+        line = f"Deducted from inventory when this sheet was built; {len(res['orders_deducted'])} orders recorded"
+        if res["orders_skipped"]:
+            line += f" (already deducted by another run: {', '.join(res['orders_skipped'])})"
+        return line
+    if commit:
+        return "Nothing deducted: no card on this sheet is in stock"
+    return "NOT deducted (preview only)" if res["source"] == "api" else None
+
+
+def reprint_routine(output_dir: str = mode.EXPORTS_DIR) -> Dict[str, Any]:
+    """Reprints the pick sheet of orders already deducted and still waiting to ship.
+
+    For a lost or spoiled sheet: the picks come from the `picked_orders` ledger and nothing
+    is deducted again.
+
+    Args:
+        output_dir (str): Folder for the reprinted sheet.
+
+    Returns:
+        Dict[str, Any]: 'status' ('success', 'empty' or 'error'), 'message' (unless success),
+            'sheet_path', 'orders', 'total_cards', 'total_allocated', 'unallocated_count', 'notes'.
+    """
+    if not manapool_client.is_configured():
+        return {"status": "error", "message": "ManaPool API credentials not configured in .env."}
+    if not ledger_exists():
+        return {"status": "error", "message": LEDGER_MISSING}
+    items, errors = manapool_client.fetch_unfulfilled_orders()
+    if errors and not items:
+        return {"status": "error", "message": errors[0], "errors": errors}
+    notes = [f"Incomplete order list: {e}" for e in errors]
+    done = picked_orders(it["order_id"] for it in items)
+    if not done:
+        return {"status": "empty", "message": "No deducted orders are waiting to ship: nothing to reprint.",
+                "notes": notes}
+
+    picks, missing = picks_from_ledger(done)
+    orders = summarize_orders(picks, missing)
+    deducted_at = ", ".join(sorted({f"{d['picked_at']:%Y-%m-%d %H:%M}" for d in done.values()}))
+    sheet_path = generate_pick_sheet_file(
+        allocated=picks,
+        unallocated=missing,
+        output_dir=output_dir,
+        source_label="Order ledger: deducted orders still waiting to ship",
+        notes=notes,
+        orders=orders,
+        stock_line=f"Already deducted ({deducted_at}); this reprint changes nothing",
+        title="PICK SHEET REPRINT (ALREADY DEDUCTED)",
+        name="pick_sheet_reprint",
+    )
+    return {
+        "status": "success",
+        "sheet_path": sheet_path,
+        "orders": orders,
+        "total_cards": sum(p["qty_to_pull"] for p in picks),
+        "total_allocated": len(picks),
+        "unallocated_count": len(missing),
+        "notes": notes,
+    }
 
 
 def main():
     """CLI entry point for pull_list_optimizer."""
     parser = argparse.ArgumentParser(description="MTG ManaPool Order Pull List Optimizer")
     parser.add_argument("picklist_csv", nargs="?", default=None, help="Path to ManaPool picklist CSV file")
-    parser.add_argument("--api", action="store_true", help="Fetch orders waiting to ship directly from ManaPool API")
-    parser.add_argument("--commit", action="store_true", help="Commit deductions to PostgreSQL inventory")
+    parser.add_argument("--api", action="store_true",
+                        help="Fetch orders waiting to ship from ManaPool API; their stock is deducted as the sheet is built")
+    parser.add_argument("--preview", action="store_true", help="With --api: build the sheet without deducting")
+    parser.add_argument("--reprint", action="store_true",
+                        help="Reprint the sheet of orders already deducted and still waiting to ship")
+    parser.add_argument("--commit", action="store_true", help="Deduct a picklist CSV's picks from PostgreSQL inventory")
     parser.add_argument("--order", dest="orders", action="append",
                         help="Only this order label (repeatable); default every order waiting to ship")
     parser.add_argument("--output-dir", default=mode.EXPORTS_DIR, help="Directory for generated pick sheet")
 
     args = parser.parse_args()
 
+    if args.reprint:
+        res = reprint_routine(output_dir=args.output_dir)
+        for note in res.get("notes", []):
+            print(f"[!] {note}", file=sys.stderr)
+        if res["status"] == "success":
+            for o in res["orders"]:
+                print(f"  {o['key']}  Order {o['order_label']}: {o['cards']} cards")
+            print(f"Reprinted Pick Sheet (already deducted): {res['sheet_path']}")
+        else:
+            print(res["message"])
+        return
     if args.api:
         print("Fetching orders waiting to ship from ManaPool API...")
-        res = process_pick_routine(source_type="api", commit=args.commit, output_dir=args.output_dir,
+        res = process_pick_routine(source_type="api", commit=not args.preview, output_dir=args.output_dir,
                                    order_labels=args.orders)
     elif args.picklist_csv:
         print(f"Processing picklist {args.picklist_csv}...")
@@ -662,6 +812,10 @@ def main():
                 print(f"Recorded as picked: {', '.join(res['orders_deducted'])}")
             if res["orders_skipped"]:
                 print(f"Skipped, already picked: {', '.join(res['orders_skipped'])}")
+        elif args.api and not args.preview:
+            print("Nothing deducted: no card on this sheet is in stock.")
+        elif args.api:
+            print("Preview: inventory was not decremented. Run without --preview to deduct.")
         else:
             print("Note: Inventory was not decremented. Pass --commit to deduct stock.")
     elif res.get("status") == "empty":
