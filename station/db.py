@@ -106,6 +106,15 @@ def init_db(schema_path: str = "schema.sql") -> None:
         conn.close()
 
 
+def normalize_box_label(label: Optional[str]) -> str:
+    """A box label as stored: trimmed and upper case ('m19 ' is box M19).
+
+    Every writer of inventory.box_label uses this; the inventory_box_label_upper check in
+    schema.sql refuses any other spelling.
+    """
+    return (label or "").strip().upper()
+
+
 def get_next_section(box_label: str, set_code: str) -> str:
     """Determines the next sequential section label for a given box and shelf set.
 
@@ -211,7 +220,7 @@ def insert_inventory_batch(inventory_data: List[Dict[str, Any]]) -> None:
             item.get("is_foil", False),
             item.get("quantity", 1),
             item.get("manapool_listed_price"),
-            item["box_label"],
+            normalize_box_label(item["box_label"]),
             item["section_label"],
             item["index_num"],
         )
@@ -368,7 +377,7 @@ def relocate_inventory(set_code: str, target_box: str) -> int:
             is changed.
     """
     set_code = set_code.strip()
-    target_box = target_box.strip()
+    target_box = normalize_box_label(target_box)
     with get_db_cursor() as cur:
         cur.execute(f"""
             SELECT i.box_label, i.section_label

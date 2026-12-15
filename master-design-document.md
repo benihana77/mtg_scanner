@@ -101,6 +101,8 @@ Module Responsibilities
 Boxes: Storage boxes are labelled `M1`–`M19`. Each set is assigned to one box via `config/set_box_map.csv`; brand-new sets are assigned at intake by operator prompt.
 Sections: Within a box, each set is split into append-only sections (`Sec-1`, `Sec-2`, …). Every intake batch for a set becomes the next section, alphabetized by card name and indexed `1..N`. Shelf order: names are compared case- and accent-insensitively (Éomer files under E; leading symbols like `+2 Mace` file first), and same-name printings go in numeric collector-number order, so the regular printing comes before showcase/other variants. Existing sections are never re-sorted. No divider slips are printed.
 Box shuffle: when a box runs out of room, a whole set moves to another box (TUI [6], or `python -m station.csv_pipeline relocate --set BLC --target M20`). The operator gives only the set code and the target box, sees what will move (sections, rows, copies, current box or boxes, and whether the target is a new box) and confirms. Every section of the set moves in one transaction; section labels and index numbers stay the same, so the shelf order inside each section is unchanged. Sections are not moved one at a time. Only `box_label` changes: box location is local and is never sent to ManaPool. The move is refused if one of the set's section labels is in two boxes, because it would merge two sections. `config/set_box_map.csv` is not updated: later intake finds the set's box from inventory, so new sections follow the move.
+
+Box labels are upper case (added 2026-12-14). SOS was intaken into a box typed `m19`, which sorted as a separate box after M19 on pick sheets; its 70 rows were moved to M19 with Box Shuffle and SOS was added to `config/set_box_map.csv`. Every writer now upper-cases the label (`db.normalize_box_label`: the new-set prompt, a box override, Box Shuffle's target, the set/box map and the rebuild import), and the `inventory_box_label_upper` CHECK refuses anything else; `schema.sql` upper-cases existing labels once before adding it.
 Special sections (box M19): `PROMOS` holds standalone promo sets (unchanged by the token design below).
 Tokens (approved design):
 - Detection: a card is a token if and only if its Scryfall `layout` (from `scryfall_cards`) is `token`, `double_faced_token` or `emblem`. No set-code or name heuristics. Art Series cards are not sold and get no special handling.
@@ -194,7 +196,7 @@ CREATE TABLE IF NOT EXISTS inventory (
     is_foil BOOLEAN DEFAULT FALSE,
     quantity INTEGER NOT NULL DEFAULT 1,
     manapool_listed_price DECIMAL(10, 2),
-    box_label VARCHAR(50) NOT NULL,
+    box_label VARCHAR(50) NOT NULL,         -- Upper case only (check inventory_box_label_upper)
     section_label VARCHAR(10) NOT NULL,     -- Sec-N for sets, TOKEN-N for token chunks
     index_num INTEGER NOT NULL,
     scanned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP

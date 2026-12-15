@@ -64,7 +64,7 @@ def load_set_box_map(map_path: str) -> Dict[str, str]:
         reader = csv.DictReader(f)
         for row in reader:
             label = row.get("set_label", "")
-            box = (row.get("Box") or "").strip()
+            box = db.normalize_box_label(row.get("Box"))
             if not box:
                 continue
             m = re.search(r"\(([A-Za-z0-9]+)\)", label)
@@ -228,7 +228,7 @@ def rebuild_database(inventory_rows: List[Dict[str, Any]]) -> None:
     params = [
         (
             r["scryfall_id"], r["back_scryfall_id"], r["manapool_product_id"], r["condition"],
-            r["is_foil"], r["quantity"], r["manapool_listed_price"], r["box_label"],
+            r["is_foil"], r["quantity"], r["manapool_listed_price"], db.normalize_box_label(r["box_label"]),
             r["section_label"], r["index_num"],
         )
         for r in inventory_rows

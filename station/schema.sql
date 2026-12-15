@@ -31,6 +31,18 @@ CREATE TABLE IF NOT EXISTS inventory (
     scanned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
+-- Box labels are upper case (M19, never m19, which sorted as a separate box). The code
+-- upper-cases every label it writes (db.normalize_box_label); this check refuses anything
+-- else. The first run upper-cases existing labels before adding the check (idempotent).
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                   WHERE conname = 'inventory_box_label_upper' AND conrelid = 'inventory'::regclass) THEN
+        UPDATE inventory SET box_label = UPPER(box_label) WHERE box_label <> UPPER(box_label);
+        ALTER TABLE inventory ADD CONSTRAINT inventory_box_label_upper CHECK (box_label = UPPER(box_label));
+    END IF;
+END $$;
+
 -- Daily Market Price Ledger Table
 CREATE TABLE IF NOT EXISTS price_history (
     price_id SERIAL PRIMARY KEY,
