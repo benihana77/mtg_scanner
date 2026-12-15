@@ -164,6 +164,42 @@ def fetch_unfulfilled_orders() -> Tuple[List[Dict[str, Any]], List[str]]:
         return [], [f"Exception while retrieving orders: {e}"]
 
 
+def fetch_order_details(order_ids: List[str]) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Reads full seller orders (`GET /seller/orders/{id}`) for printing packing slips (read only).
+
+    Unlike `fetch_unfulfilled_orders`, this returns buyer data: the shipping address and
+    payment totals that a packing slip carries. It is meant only for `packing_slip`, which
+    prints them and keeps nothing; callers must not store, log or display these orders.
+
+    Args:
+        order_ids (List[str]): ManaPool order UUIDs, in the order wanted.
+
+    Returns:
+        Tuple[List[Dict[str, Any]], List[str]]: (the 'order' objects, in the given order,
+            skipping any that failed; errors, naming the order ID only).
+    """
+    if not is_configured():
+        return [], ["ManaPool API is not configured. Supply MANAPOOL_EMAIL and MANAPOOL_API_TOKEN in .env"]
+    orders: List[Dict[str, Any]] = []
+    errors: List[str] = []
+    for order_id in order_ids:
+        try:
+            resp = _request("GET", f"{BASE_URL}/seller/orders/{order_id}", headers=get_headers(), timeout=15)
+        except Exception as e:
+            errors.append(f"Order {order_id}: {e}")
+            continue
+        if resp.status_code != 200:
+            errors.append(f"Order {order_id}: HTTP {resp.status_code}")
+            continue
+        order = resp.json().get("order")
+        if order:
+            orders.append(order)
+        else:
+            errors.append(f"Order {order_id}: no order in the response")
+        time.sleep(0.05)
+    return orders, errors
+
+
 def build_inventory_payload(
     items: List[Dict[str, Any]],
     aggregate_with_db: bool = True,

@@ -8,3 +8,5 @@ test_exports/
 audits/
 intake/
 dev/
+# Store branding stays off the public repository (packing slips)
+config/store_logo.*

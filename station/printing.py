@@ -1,7 +1,7 @@
 """Sends printable sheets to the station's printer through CUPS (`lp`).
 
 The printer is named by SHEET_PRINTER in `.env` (`lpstat -p` lists the names); the computer
-needs no default printer. Sheets print one-sided. Nothing here runs unless asked: the TUI
+needs no default printer. Sheets print one-sided at actual size. Nothing here runs unless asked: the TUI
 asks "Print now?" after building a pick sheet, and the CLI prints only with `--print`.
 """
 
@@ -42,7 +42,9 @@ def print_file(path: str, title: Optional[str] = None) -> Tuple[bool, str]:
     lp = shutil.which("lp")
     if not lp:
         return False, "Nothing printed: lp (CUPS) is not installed."
-    cmd = [lp, "-d", name, "-o", "sides=one-sided", "-t", title or os.path.basename(path), path]
+    # Actual size, never "fit to page": a packing slip's address must land in the envelope window.
+    cmd = [lp, "-d", name, "-o", "sides=one-sided", "-o", "print-scaling=none",
+           "-t", title or os.path.basename(path), path]
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=LP_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired) as e:

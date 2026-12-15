@@ -29,7 +29,8 @@ class TestPrintFile(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("Sent to Brother_Test (request id is Brother_Test-12", message)
         cmd = run.call_args[0][0]
-        self.assertEqual(cmd[:5], ["/usr/bin/lp", "-d", "Brother_Test", "-o", "sides=one-sided"])
+        self.assertEqual(cmd[:7], ["/usr/bin/lp", "-d", "Brother_Test", "-o", "sides=one-sided",
+                                   "-o", "print-scaling=none"])
         self.assertEqual(cmd[-1], self.path)
 
     def test_no_printer_set_prints_nothing(self):
