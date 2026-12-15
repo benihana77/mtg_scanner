@@ -79,7 +79,7 @@ def resolve_set_box(
         prompt_callback (Optional[Any]): Callback function to prompt user in custom UI.
 
     Returns:
-        str: Physical box identifier (e.g. 'M2').
+        str: Physical box identifier, upper case (e.g. 'M2'; a typed 'm2' is 'M2').
     """
     set_code = set_code.strip().upper()
 
@@ -87,10 +87,10 @@ def resolve_set_box(
     if set_code == db.TOKENS_SET:
         token_box = db.get_token_box()
         if token_box:
-            return token_box.strip()
+            return db.normalize_box_label(token_box)
         mapped = import_live_inventory.load_set_box_map(SET_BOX_MAP_CSV).get(db.TOKENS_SET)
         if mapped:
-            return mapped
+            return db.normalize_box_label(mapped)
     else:
         query = f"""
             SELECT DISTINCT i.box_label
@@ -103,13 +103,13 @@ def resolve_set_box(
             cur.execute(query, (set_code,))
             row = cur.fetchone()
             if row and row.get("box_label"):
-                return row["box_label"].strip()
+                return db.normalize_box_label(row["box_label"])
 
     # 2. New set not in inventory: check callback first
     if prompt_callback:
         user_box = prompt_callback(set_code)
         if user_box and user_box.strip():
-            return user_box.strip()
+            return db.normalize_box_label(user_box)
 
     # 3. Prompt user via stdin if interactive
     if interactive and sys.stdin.isatty():
@@ -117,7 +117,7 @@ def resolve_set_box(
         user_box = input(f"Enter physical box label for '{set_code}' (e.g. M1..M19): ").strip()
         while not user_box:
             user_box = input(f"Box label cannot be empty. Enter box label for '{set_code}': ").strip()
-        return user_box
+        return db.normalize_box_label(user_box)
 
     raise ValueError(f"Set '{set_code}' does not exist in inventory and no box was provided.")
 
@@ -201,11 +201,11 @@ def ingest_csv_batch(
     for shelf_set in sorted(groups):
         rows = groups[shelf_set]
         is_tokens = shelf_set == db.TOKENS_SET
-        target_box = (None if is_tokens else box_label) or resolve_set_box(
+        target_box = db.normalize_box_label((None if is_tokens else box_label) or resolve_set_box(
             shelf_set,
             interactive=interactive,
             prompt_callback=prompt_callback,
-        )
+        ))
         actual_section = (None if is_tokens else section_label) or db.get_next_section(target_box, shelf_set)
         set_boxes[shelf_set] = target_box
         set_sections[shelf_set] = actual_section
@@ -313,8 +313,8 @@ def generate_manapool_upload_csv(
 def plan_relocation(set_code: str, target_box: str) -> Dict[str, Any]:
     """Checks a whole-set move to another box and summarises it. Nothing is written.
 
-    Every section of the shelf set moves (for 'TOKENS', every TOKEN-n chunk). A target box
-    that matches an existing box label case-insensitively uses that box's spelling.
+    Every section of the shelf set moves (for 'TOKENS', every TOKEN-n chunk). The target box
+    is upper-cased like every box label ('m20' is box M20).
 
     Args:
         set_code (str): Set code (e.g. 'BLC'), or 'TOKENS' for every token chunk.
@@ -329,7 +329,7 @@ def plan_relocation(set_code: str, target_box: str) -> Dict[str, Any]:
             'invalid', 'not_found', 'already_there' or 'clash' (with 'clashes'): with 'message'.
     """
     set_code = set_code.strip().upper()
-    target_box = target_box.strip()
+    target_box = db.normalize_box_label(target_box)
     if not set_code or not target_box:
         return {"status": "invalid", "message": "Enter both a set code and a box label."}
 
@@ -338,7 +338,6 @@ def plan_relocation(set_code: str, target_box: str) -> Dict[str, Any]:
         return {"status": "not_found", "message": f"Set {set_code} is not in inventory."}
 
     boxes = db.get_distinct_boxes()
-    target_box = next((b for b in boxes if b.lower() == target_box.lower()), target_box)
     source_boxes = sorted({s["box_label"] for s in sections})
     if source_boxes == [target_box]:
         return {"status": "already_there", "message": f"{set_code} is already all in {target_box}."}

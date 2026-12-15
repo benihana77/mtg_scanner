@@ -245,7 +245,7 @@ class TestMTGInterimPipeline(unittest.TestCase):
         csv_file = self.create_mock_manapool_csv("batch1.csv", mock_cards)
         res = csv_pipeline.ingest_csv_batch(
             file_path=csv_file,
-            box_label="TestBox-1",
+            box_label="TESTBOX-1",
             output_dir=self.test_dir,
         )
 
@@ -258,7 +258,7 @@ class TestMTGInterimPipeline(unittest.TestCase):
             SELECT i.index_num, c.name, i.section_label, i.quantity, i.is_foil
             FROM inventory i
             JOIN scryfall_cards c ON i.scryfall_id = c.scryfall_id
-            WHERE i.box_label = 'TestBox-1' AND LOWER(c.set_code) = 'test'
+            WHERE i.box_label = 'TESTBOX-1' AND LOWER(c.set_code) = 'test'
             ORDER BY i.index_num;
         """
         with db.get_db_cursor(commit=False) as cur:
@@ -305,17 +305,17 @@ class TestMTGInterimPipeline(unittest.TestCase):
 
         # Batch 1 -> Sec-1
         csv1 = self.create_mock_manapool_csv("sec1.csv", mock_cards)
-        csv_pipeline.ingest_csv_batch(csv1, "TestBox-1", output_dir=self.test_dir)
+        csv_pipeline.ingest_csv_batch(csv1, "TESTBOX-1", output_dir=self.test_dir)
 
         # Batch 2 -> Sec-2
         csv2 = self.create_mock_manapool_csv("sec2.csv", mock_cards)
-        res2 = csv_pipeline.ingest_csv_batch(csv2, "TestBox-1", output_dir=self.test_dir)
+        res2 = csv_pipeline.ingest_csv_batch(csv2, "TESTBOX-1", output_dir=self.test_dir)
 
         query = """
             SELECT DISTINCT section_label 
             FROM inventory i
             JOIN scryfall_cards c ON i.scryfall_id = c.scryfall_id
-            WHERE i.box_label = 'TestBox-1' AND LOWER(c.set_code) = 'test'
+            WHERE i.box_label = 'TESTBOX-1' AND LOWER(c.set_code) = 'test'
             ORDER BY section_label;
         """
         with db.get_db_cursor(commit=False) as cur:
@@ -336,7 +336,7 @@ class TestMTGInterimPipeline(unittest.TestCase):
                     for r in cur.fetchall()}
 
     def ingest_shuffle_set(self) -> None:
-        """TEST Sec-1 (3 rows, one a TEST-coded token) and Sec-2, plus set OTHR, all in TestBox-1."""
+        """TEST Sec-1 (3 rows, one a TEST-coded token) and Sec-2, plus set OTHR, all in TESTBOX-1."""
         batches = [
             ("shuffle1.csv", [self.token_row("TEST", "30", "Sol Ring", layout="normal", qty="5"),
                               self.token_row("TEST", "10", "Arcane Signet", layout="normal"),
@@ -346,8 +346,8 @@ class TestMTGInterimPipeline(unittest.TestCase):
         ]
         for name, rows in batches:
             csv_file = self.create_mock_manapool_csv(name, rows)
-            csv_pipeline.ingest_csv_batch(csv_file, "TestBox-1", output_dir=self.test_dir,
-                                          prompt_callback=lambda s: "TestBox-1")
+            csv_pipeline.ingest_csv_batch(csv_file, "TESTBOX-1", output_dir=self.test_dir,
+                                          prompt_callback=lambda s: "TESTBOX-1")
 
     def test_03_box_shuffle_moves_every_section(self):
         """Relocating a set moves all its sections to the new box, keeping section labels and indexes."""
@@ -357,42 +357,64 @@ class TestMTGInterimPipeline(unittest.TestCase):
             cur.execute("UPDATE inventory SET quantity = 0 WHERE manapool_product_id = 'pid-TEST-10';")
         before = self.locations()
 
-        plan = csv_pipeline.plan_relocation(" test ", "TestBox-2")
+        plan = csv_pipeline.plan_relocation(" test ", "TESTBOX-2")
         self.assertEqual(plan["status"], "ready")
         self.assertEqual(plan["set_code"], "TEST")
         self.assertEqual([s["section_label"] for s in plan["sections"]], ["Sec-1", "Sec-2"])
         self.assertEqual((plan["total_lines"], plan["total_cards"], plan["moving_lines"]), (3, 8, 3))
-        self.assertEqual(plan["source_boxes"], ["TestBox-1"])
+        self.assertEqual(plan["source_boxes"], ["TESTBOX-1"])
         self.assertTrue(plan["new_box"])
         preview = csv_pipeline.format_relocation_plan(plan)
-        self.assertEqual(preview[:2], ["Move TEST: 2 sections, 3 rows, 8 copies", "From TestBox-1 to TestBox-2 (new box)"])
+        self.assertEqual(preview[:2], ["Move TEST: 2 sections, 3 rows, 8 copies", "From TESTBOX-1 to TESTBOX-2 (new box)"])
         self.assertEqual(self.locations(), before)  # planning writes nothing
 
         # Box location is local only: nothing may reach ManaPool (or any HTTP endpoint).
         with patch("requests.Session.request") as http:
-            res = csv_pipeline.relocate_box("TEST", "TestBox-2")
+            res = csv_pipeline.relocate_box("TEST", "TESTBOX-2")
         http.assert_not_called()
 
         self.assertEqual(res["status"], "success")
         self.assertEqual(res["updated_rows"], 3)
         # Only TEST's Sec-n rows change, and only their box. The TEST-coded token stays in its
         # TOKEN-1 chunk, and OTHR stays put.
-        expected = {i: (s, "TestBox-2" if s == "TEST" and sec.startswith("Sec-") else box, sec, idx)
+        expected = {i: (s, "TESTBOX-2" if s == "TEST" and sec.startswith("Sec-") else box, sec, idx)
                     for i, (s, box, sec, idx) in before.items()}
         self.assertEqual(self.locations(), expected)
-        self.assertEqual(self.section_rows("TOKEN-1")[0]["box_label"], "TestBox-1")
+        self.assertEqual(self.section_rows("TOKEN-1")[0]["box_label"], "TESTBOX-1")
 
         # Again: nothing left to move.
-        self.assertEqual(csv_pipeline.relocate_box("TEST", "TestBox-2")["status"], "already_there")
+        self.assertEqual(csv_pipeline.relocate_box("TEST", "TESTBOX-2")["status"], "already_there")
 
-        # A target typed in another case uses the existing box's label.
+        # A target typed in lower case is the same (upper-case) box.
         back = csv_pipeline.plan_relocation("TEST", "testbox-1")
-        self.assertEqual(back["target_box"], "TestBox-1")
+        self.assertEqual(back["target_box"], "TESTBOX-1")
         self.assertFalse(back["new_box"])
-        self.assertIn("From TestBox-2 to TestBox-1 (also holds OTHR, TOKENS)", csv_pipeline.format_relocation_plan(back))
+        self.assertIn("From TESTBOX-2 to TESTBOX-1 (also holds OTHR, TOKENS)", csv_pipeline.format_relocation_plan(back))
 
-        self.assertEqual(csv_pipeline.plan_relocation("NOPE", "TestBox-2")["status"], "not_found")
+        self.assertEqual(csv_pipeline.plan_relocation("NOPE", "TESTBOX-2")["status"], "not_found")
         self.assertEqual(csv_pipeline.plan_relocation("TEST", "  ")["status"], "invalid")
+
+    def test_03b_box_labels_are_always_upper_case(self):
+        """A box typed in lower case (new-set prompt, box override, Box Shuffle) is stored upper case,
+        and the database refuses a lower-case label from anything else."""
+        csv_pipeline.ingest_csv_batch(self.create_mock_manapool_csv("new_set.csv", [
+            self.token_row("NEWS", "1", "New Card", layout="normal")]),
+            output_dir=self.test_dir, interactive=False, prompt_callback=lambda s: " m20 ")
+        csv_pipeline.ingest_csv_batch(self.create_mock_manapool_csv("override.csv", [
+            self.token_row("OTHR", "1", "Other Card", layout="normal")]),
+            "testbox-9", output_dir=self.test_dir)
+        boxes = {s: box for s, box, _, _ in self.locations().values()}
+        self.assertEqual((boxes["NEWS"], boxes["OTHR"]), ("M20", "TESTBOX-9"))
+
+        # The next batch of the same set finds its box whatever case is typed.
+        self.assertEqual(csv_pipeline.resolve_set_box("news", interactive=False), "M20")
+        self.assertEqual(csv_pipeline.relocate_box("NEWS", "m21")["target_box"], "M21")
+        self.assertEqual({s: box for s, box, _, _ in self.locations().values()}["NEWS"], "M21")
+
+        with self.assertRaises(psycopg2.errors.CheckViolation):
+            with db.get_db_cursor() as cur:
+                cur.execute("UPDATE inventory SET box_label = 'm21' WHERE box_label = 'M21';")
+        self.assertEqual(db.normalize_box_label("  m5 "), "M5")
 
     def test_04_picklist_fulfillment_and_stock_deduction(self):
         """Verifies traversal route optimization (Box -> Set -> Sec -> Index) and stock deduction."""
@@ -440,8 +462,8 @@ class TestMTGInterimPipeline(unittest.TestCase):
 
         csv_a = self.create_mock_manapool_csv("box_a.csv", box_a_cards)
         csv_b = self.create_mock_manapool_csv("box_b.csv", box_b_cards)
-        csv_pipeline.ingest_csv_batch(csv_a, "TestBox-A", output_dir=self.test_dir)
-        csv_pipeline.ingest_csv_batch(csv_b, "TestBox-B", output_dir=self.test_dir)
+        csv_pipeline.ingest_csv_batch(csv_a, "TESTBOX-A", output_dir=self.test_dir)
+        csv_pipeline.ingest_csv_batch(csv_b, "TESTBOX-B", output_dir=self.test_dir)
 
         # 2. Create picklist matching order
         picklist_path = os.path.join(self.test_dir, "test_picklist.csv")
@@ -467,13 +489,13 @@ class TestMTGInterimPipeline(unittest.TestCase):
         self.assertEqual(res["total_cards"], 4)  # 1 + 2 + 1
         self.assertEqual(res["unallocated_count"], 0)
 
-        # 4. Verify traversal order: TestBox-A items MUST precede TestBox-B items
+        # 4. Verify traversal order: TESTBOX-A items MUST precede TESTBOX-B items
         allocated = res["allocated_items"]
-        self.assertEqual(allocated[0]["box_label"], "TestBox-A")
-        self.assertEqual(allocated[1]["box_label"], "TestBox-A")
-        self.assertEqual(allocated[2]["box_label"], "TestBox-B")
+        self.assertEqual(allocated[0]["box_label"], "TESTBOX-A")
+        self.assertEqual(allocated[1]["box_label"], "TESTBOX-A")
+        self.assertEqual(allocated[2]["box_label"], "TESTBOX-B")
 
-        # In TestBox-A, Counterspell (Index 1) precedes Island (Index 2)
+        # In TESTBOX-A, Counterspell (Index 1) precedes Island (Index 2)
         self.assertEqual(allocated[0]["name"], "Counterspell")
         self.assertEqual(allocated[1]["name"], "Island")
         self.assertEqual(allocated[2]["name"], "Dark Ritual")
@@ -483,7 +505,7 @@ class TestMTGInterimPipeline(unittest.TestCase):
             SELECT c.name, i.quantity
             FROM inventory i
             JOIN scryfall_cards c ON i.scryfall_id = c.scryfall_id
-            WHERE i.box_label IN ('TestBox-A', 'TestBox-B') AND LOWER(c.set_code) = 'test'
+            WHERE i.box_label IN ('TESTBOX-A', 'TESTBOX-B') AND LOWER(c.set_code) = 'test'
             ORDER BY c.name;
         """
         with db.get_db_cursor(commit=False) as cur:
@@ -510,7 +532,7 @@ class TestMTGInterimPipeline(unittest.TestCase):
         not just the single batch quantity (which would overwrite/wipe existing stock).
         """
         test_product_id = "00000000-0000-0000-0000-000000000099"
-        # Batch 1: Ingest 3 copies of card into TestBox-1
+        # Batch 1: Ingest 3 copies of card into TESTBOX-1
         batch_1_cards = [{
             "product_type": "mtg_single",
             "product_id": test_product_id,
@@ -524,9 +546,9 @@ class TestMTGInterimPipeline(unittest.TestCase):
             "quantity": "3",
         }]
         csv1 = self.create_mock_manapool_csv("api_batch1.csv", batch_1_cards)
-        csv_pipeline.ingest_csv_batch(csv1, "TestBox-1", output_dir=self.test_dir)
+        csv_pipeline.ingest_csv_batch(csv1, "TESTBOX-1", output_dir=self.test_dir)
 
-        # Batch 2: Ingest 2 MORE copies of the same card into TestBox-2
+        # Batch 2: Ingest 2 MORE copies of the same card into TESTBOX-2
         batch_2_cards = [{
             "product_type": "mtg_single",
             "product_id": test_product_id,
@@ -540,9 +562,9 @@ class TestMTGInterimPipeline(unittest.TestCase):
             "quantity": "2",
         }]
         csv2 = self.create_mock_manapool_csv("api_batch2.csv", batch_2_cards)
-        csv_pipeline.ingest_csv_batch(csv2, "TestBox-2", output_dir=self.test_dir)
+        csv_pipeline.ingest_csv_batch(csv2, "TESTBOX-2", output_dir=self.test_dir)
 
-        # Verify DB totals: TestBox-1 has 3, TestBox-2 has 2 -> Total should be 5
+        # Verify DB totals: TESTBOX-1 has 3, TESTBOX-2 has 2 -> Total should be 5
         db_totals = db.get_total_quantities_by_product_ids([test_product_id])
         self.assertEqual(db_totals[test_product_id], 5)
 
@@ -577,7 +599,7 @@ class TestMTGInterimPipeline(unittest.TestCase):
 
     def test_06_auto_box_resolution_and_multi_set_intake(self):
         """Verifies multi-set CSV intake auto-resolves each set's box and allocates Sec-2."""
-        # 1. Establish initial baseline: TESTA in TestBox-1 (Sec-1), TESTB in TestBox-2 (Sec-1)
+        # 1. Establish initial baseline: TESTA in TESTBOX-1 (Sec-1), TESTB in TESTBOX-2 (Sec-1)
         init_cards_a = [{
             "product_type": "mtg_single",
             "product_id": "00000000-0000-0000-0000-000000000101",
@@ -604,8 +626,8 @@ class TestMTGInterimPipeline(unittest.TestCase):
         }]
         csv_init_a = self.create_mock_manapool_csv("init_a.csv", init_cards_a)
         csv_init_b = self.create_mock_manapool_csv("init_b.csv", init_cards_b)
-        csv_pipeline.ingest_csv_batch(csv_init_a, box_label="TestBox-1", output_dir=self.test_dir)
-        csv_pipeline.ingest_csv_batch(csv_init_b, box_label="TestBox-2", output_dir=self.test_dir)
+        csv_pipeline.ingest_csv_batch(csv_init_a, box_label="TESTBOX-1", output_dir=self.test_dir)
+        csv_pipeline.ingest_csv_batch(csv_init_b, box_label="TESTBOX-2", output_dir=self.test_dir)
 
         # 2. Prepare multi-set CSV with new cards for BOTH TESTA and TESTB
         multi_cards = [
@@ -656,10 +678,10 @@ class TestMTGInterimPipeline(unittest.TestCase):
         )
 
         self.assertEqual(res["status"], "success")
-        self.assertEqual(res["set_boxes"]["TESTA"], "TestBox-1")
-        self.assertEqual(res["set_boxes"]["TESTB"], "TestBox-2")
+        self.assertEqual(res["set_boxes"]["TESTA"], "TESTBOX-1")
+        self.assertEqual(res["set_boxes"]["TESTB"], "TESTBOX-2")
 
-        # 4. Verify TESTA was assigned to Sec-2 in TestBox-1, alphabetized
+        # 4. Verify TESTA was assigned to Sec-2 in TESTBOX-1, alphabetized
         query_a = """
             SELECT i.section_label, i.index_num, c.name, i.box_label
             FROM inventory i
@@ -675,13 +697,13 @@ class TestMTGInterimPipeline(unittest.TestCase):
         # Bravo precedes Zeta
         self.assertEqual(rows_a[0]["name"], "Bravo Card A3")
         self.assertEqual(rows_a[0]["index_num"], 1)
-        self.assertEqual(rows_a[0]["box_label"], "TestBox-1")
+        self.assertEqual(rows_a[0]["box_label"], "TESTBOX-1")
 
         self.assertEqual(rows_a[1]["name"], "Zeta Card A2")
         self.assertEqual(rows_a[1]["index_num"], 2)
-        self.assertEqual(rows_a[1]["box_label"], "TestBox-1")
+        self.assertEqual(rows_a[1]["box_label"], "TESTBOX-1")
 
-        # 5. Verify TESTB was assigned to Sec-2 in TestBox-2
+        # 5. Verify TESTB was assigned to Sec-2 in TESTBOX-2
         query_b = """
             SELECT i.section_label, i.index_num, c.name, i.box_label
             FROM inventory i
@@ -696,7 +718,7 @@ class TestMTGInterimPipeline(unittest.TestCase):
         self.assertEqual(len(rows_b), 1)
         self.assertEqual(rows_b[0]["name"], "Delta Card B2")
         self.assertEqual(rows_b[0]["index_num"], 1)
-        self.assertEqual(rows_b[0]["box_label"], "TestBox-2")
+        self.assertEqual(rows_b[0]["box_label"], "TESTBOX-2")
 
     def test_07_unmapped_new_set_callback_and_db_persistence(self):
         """Verifies unmapped new set queries callback, assigns Sec-1, and future batches resolve via DB."""
@@ -714,16 +736,16 @@ class TestMTGInterimPipeline(unittest.TestCase):
         }]
         csv_file = self.create_mock_manapool_csv("testhob.csv", new_card)
 
-        # Batch 1: Ingest brand new set with callback returning TestBox-5
+        # Batch 1: Ingest brand new set with callback returning TESTBOX-5
         res = csv_pipeline.ingest_csv_batch(
             file_path=csv_file,
             box_label=None,
             output_dir=self.test_dir,
-            prompt_callback=lambda s: "TestBox-5",
+            prompt_callback=lambda s: "TESTBOX-5",
         )
 
         self.assertEqual(res["status"], "success")
-        self.assertEqual(res["set_boxes"]["TESTHOB"], "TestBox-5")
+        self.assertEqual(res["set_boxes"]["TESTHOB"], "TESTBOX-5")
 
         # Verify DB records
         query = """
@@ -737,12 +759,12 @@ class TestMTGInterimPipeline(unittest.TestCase):
             rows = cur.fetchall()
 
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["box_label"], "TestBox-5")
+        self.assertEqual(rows[0]["box_label"], "TESTBOX-5")
         self.assertEqual(rows[0]["section_label"], "Sec-1")
         self.assertEqual(rows[0]["index_num"], 1)
 
         # Batch 2: Subsequent intake of TESTHOB without any prompt callback or box_label
-        # It must resolve TestBox-5 purely from PostgreSQL inventory and allocate Sec-2!
+        # It must resolve TESTBOX-5 purely from PostgreSQL inventory and allocate Sec-2!
         second_card = [{
             "product_type": "mtg_single",
             "product_id": "00000000-0000-0000-0000-000000000107",
@@ -763,7 +785,7 @@ class TestMTGInterimPipeline(unittest.TestCase):
             prompt_callback=None,  # No callback needed! Resolved purely from DB.
         )
         self.assertEqual(res2["status"], "success")
-        self.assertEqual(res2["set_boxes"]["TESTHOB"], "TestBox-5")
+        self.assertEqual(res2["set_boxes"]["TESTHOB"], "TESTBOX-5")
 
         query_sec2 = """
             SELECT i.section_label, i.box_label, i.index_num
@@ -776,7 +798,7 @@ class TestMTGInterimPipeline(unittest.TestCase):
             rows2 = cur.fetchall()
 
         self.assertEqual(len(rows2), 1)
-        self.assertEqual(rows2[0]["box_label"], "TestBox-5")
+        self.assertEqual(rows2[0]["box_label"], "TESTBOX-5")
         self.assertEqual(rows2[0]["section_label"], "Sec-2")
         self.assertEqual(rows2[0]["index_num"], 1)
 
@@ -836,20 +858,20 @@ class TestMTGInterimPipeline(unittest.TestCase):
         c3 = self.create_mock_manapool_csv("t8_b1_b1.csv", cards_b1_b1)
         c4 = self.create_mock_manapool_csv("t8_b2_a1.csv", cards_b2_a1)
 
-        csv_pipeline.ingest_csv_batch(c1, box_label="TestBox-1", section_label="Sec-1", output_dir=self.test_dir)
-        csv_pipeline.ingest_csv_batch(c2, box_label="TestBox-1", section_label="Sec-2", output_dir=self.test_dir)
-        csv_pipeline.ingest_csv_batch(c3, box_label="TestBox-1", section_label="Sec-1", output_dir=self.test_dir)
-        csv_pipeline.ingest_csv_batch(c4, box_label="TestBox-2", section_label="Sec-1", output_dir=self.test_dir)
+        csv_pipeline.ingest_csv_batch(c1, box_label="TESTBOX-1", section_label="Sec-1", output_dir=self.test_dir)
+        csv_pipeline.ingest_csv_batch(c2, box_label="TESTBOX-1", section_label="Sec-2", output_dir=self.test_dir)
+        csv_pipeline.ingest_csv_batch(c3, box_label="TESTBOX-1", section_label="Sec-1", output_dir=self.test_dir)
+        csv_pipeline.ingest_csv_batch(c4, box_label="TESTBOX-2", section_label="Sec-1", output_dir=self.test_dir)
 
         # Create picklist requesting all 4 in inverted order
         pick_file = os.path.join(self.test_dir, "t8_pick.csv")
         with open(pick_file, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             w.writerow(["Qty", "Description", "Set", "Condition", "Finish", "Lang", "Number"])
-            w.writerow(["1", "Angel", "TESTA", "NM", "NF", "EN", "40"])  # TestBox-2
-            w.writerow(["1", "Beta", "TESTB", "NM", "NF", "EN", "30"])   # TestBox-1, TESTB
-            w.writerow(["1", "Bravo", "TESTA", "NM", "NF", "EN", "20"])  # TestBox-1, TESTA, Sec-2
-            w.writerow(["1", "Avacyn", "TESTA", "NM", "NF", "EN", "10"]) # TestBox-1, TESTA, Sec-1
+            w.writerow(["1", "Angel", "TESTA", "NM", "NF", "EN", "40"])  # TESTBOX-2
+            w.writerow(["1", "Beta", "TESTB", "NM", "NF", "EN", "30"])   # TESTBOX-1, TESTB
+            w.writerow(["1", "Bravo", "TESTA", "NM", "NF", "EN", "20"])  # TESTBOX-1, TESTA, Sec-2
+            w.writerow(["1", "Avacyn", "TESTA", "NM", "NF", "EN", "10"]) # TESTBOX-1, TESTA, Sec-1
 
         res = pull_list_optimizer.process_pick_routine(
             source_type="csv",
@@ -863,27 +885,27 @@ class TestMTGInterimPipeline(unittest.TestCase):
         self.assertEqual(len(allocated), 4)
 
         # Expected traversal order strictly:
-        # 1. TestBox-1, TESTA, Sec-1: Avacyn
-        # 2. TestBox-1, TESTA, Sec-2: Bravo
-        # 3. TestBox-1, TESTB, Sec-1: Beta
-        # 4. TestBox-2, TESTA, Sec-1: Angel
+        # 1. TESTBOX-1, TESTA, Sec-1: Avacyn
+        # 2. TESTBOX-1, TESTA, Sec-2: Bravo
+        # 3. TESTBOX-1, TESTB, Sec-1: Beta
+        # 4. TESTBOX-2, TESTA, Sec-1: Angel
         self.assertEqual(allocated[0]["name"], "Avacyn")
-        self.assertEqual(allocated[0]["box_label"], "TestBox-1")
+        self.assertEqual(allocated[0]["box_label"], "TESTBOX-1")
         self.assertEqual(allocated[0]["set_code"], "TESTA")
         self.assertEqual(allocated[0]["section_label"], "Sec-1")
 
         self.assertEqual(allocated[1]["name"], "Bravo")
-        self.assertEqual(allocated[1]["box_label"], "TestBox-1")
+        self.assertEqual(allocated[1]["box_label"], "TESTBOX-1")
         self.assertEqual(allocated[1]["set_code"], "TESTA")
         self.assertEqual(allocated[1]["section_label"], "Sec-2")
 
         self.assertEqual(allocated[2]["name"], "Beta")
-        self.assertEqual(allocated[2]["box_label"], "TestBox-1")
+        self.assertEqual(allocated[2]["box_label"], "TESTBOX-1")
         self.assertEqual(allocated[2]["set_code"], "TESTB")
         self.assertEqual(allocated[2]["section_label"], "Sec-1")
 
         self.assertEqual(allocated[3]["name"], "Angel")
-        self.assertEqual(allocated[3]["box_label"], "TestBox-2")
+        self.assertEqual(allocated[3]["box_label"], "TESTBOX-2")
         self.assertEqual(allocated[3]["set_code"], "TESTA")
         self.assertEqual(allocated[3]["section_label"], "Sec-1")
 
@@ -920,10 +942,10 @@ class TestMTGInterimPipeline(unittest.TestCase):
     def test_09_tokens_form_append_only_chunks_in_token_box(self):
         """Tokens from every set in a batch become one TOKEN-n chunk; the next batch gets TOKEN-n+1."""
         # First token chunk: box comes from the Set/Box map's TOKENS row.
-        self.write_set_box_map({"TOKENS": "TestBox-T"})
+        self.write_set_box_map({"TOKENS": "TESTBOX-T"})
         seed = self.create_mock_manapool_csv("tok_seed.csv", [self.token_row("TSEED", "1", "Angel")])
         csv_pipeline.ingest_csv_batch(seed, output_dir=self.test_dir, prompt_callback=lambda s: "WrongBox")
-        self.assertEqual(self.section_rows("TOKEN-1")[0]["box_label"], "TestBox-T")
+        self.assertEqual(self.section_rows("TOKEN-1")[0]["box_label"], "TESTBOX-T")
 
         # After that the existing chunk decides the box, even if the map changes.
         self.write_set_box_map({"TOKENS": "WrongBox"})
@@ -943,18 +965,18 @@ class TestMTGInterimPipeline(unittest.TestCase):
         ]
         csv_file = self.create_mock_manapool_csv("tok_batch.csv", batch)
         res = csv_pipeline.ingest_csv_batch(
-            csv_file, output_dir=self.test_dir, prompt_callback=lambda s: "TestBox-R",
+            csv_file, output_dir=self.test_dir, prompt_callback=lambda s: "TESTBOX-R",
         )
 
         self.assertEqual(res["status"], "success")
-        self.assertEqual(res["set_boxes"]["TOKENS"], "TestBox-T")
+        self.assertEqual(res["set_boxes"]["TOKENS"], "TESTBOX-T")
         self.assertEqual(res["set_sections"]["TOKENS"], "TOKEN-2")
         self.assertEqual(res["set_sections"]["TESTR"], "Sec-1")
 
         chunk = self.section_rows("TOKEN-2")
         self.assertEqual([r["name"] for r in chunk], ["Ant", "Beast", "Ob Nixilis Emblem", "Zombie"])
         self.assertEqual([r["index_num"] for r in chunk], [1, 2, 3, 4])
-        self.assertTrue(all(r["box_label"] == "TestBox-T" for r in chunk))
+        self.assertTrue(all(r["box_label"] == "TESTBOX-T" for r in chunk))
         self.assertIsNotNone(chunk[1]["back_scryfall_id"])  # combo keeps its back face
         self.assertEqual(self.section_rows("TOKEN-1")[0]["name"], "Angel")  # old chunk untouched
 
@@ -965,7 +987,7 @@ class TestMTGInterimPipeline(unittest.TestCase):
             self.token_row("TESTR", "999", "Typo Card", layout="normal", _skip_seed=True),
         ]
         csv_file = self.create_mock_manapool_csv("unresolved.csv", rows)
-        res = csv_pipeline.ingest_csv_batch(csv_file, box_label="TestBox-1", output_dir=self.test_dir)
+        res = csv_pipeline.ingest_csv_batch(csv_file, box_label="TESTBOX-1", output_dir=self.test_dir)
 
         self.assertEqual(res["status"], "unresolved")
         self.assertEqual([r["number"] for r in res["unresolved"]], ["999"])
@@ -978,17 +1000,17 @@ class TestMTGInterimPipeline(unittest.TestCase):
             ("reloc2.csv", [self.token_row("TMMM", "1", "Bear")]),
         ]:
             csv_file = self.create_mock_manapool_csv(name, rows)
-            csv_pipeline.ingest_csv_batch(csv_file, output_dir=self.test_dir, prompt_callback=lambda s: "TestBox-T")
+            csv_pipeline.ingest_csv_batch(csv_file, output_dir=self.test_dir, prompt_callback=lambda s: "TESTBOX-T")
 
         # Chunks spread over two boxes all gather in the target box.
         with db.get_db_cursor() as cur:
-            cur.execute("UPDATE inventory SET box_label = 'TestBox-T3' WHERE section_label = 'TOKEN-2';")
-        res = csv_pipeline.relocate_box("tokens", "TestBox-T2")
+            cur.execute("UPDATE inventory SET box_label = 'TESTBOX-T3' WHERE section_label = 'TOKEN-2';")
+        res = csv_pipeline.relocate_box("tokens", "TESTBOX-T2")
         self.assertEqual(res["status"], "success")
-        self.assertEqual(res["source_boxes"], ["TestBox-T", "TestBox-T3"])
+        self.assertEqual(res["source_boxes"], ["TESTBOX-T", "TESTBOX-T3"])
         self.assertEqual(res["updated_rows"], 3)
-        self.assertEqual(db.get_token_box(), "TestBox-T2")
-        self.assertEqual({r["section_label"] for r in db.get_inventory_summary("TestBox-T2")}, {"TOKEN-1", "TOKEN-2"})
+        self.assertEqual(db.get_token_box(), "TESTBOX-T2")
+        self.assertEqual({r["section_label"] for r in db.get_inventory_summary("TESTBOX-T2")}, {"TOKEN-1", "TOKEN-2"})
 
         picks = [
             {"Qty": 1, "Description": "Zombie", "Set": "TAAA", "Number": "1", "is_foil": False},
@@ -1011,7 +1033,7 @@ class TestMTGInterimPipeline(unittest.TestCase):
             {**self.token_row("TESTP", "3", "Counterspell", layout="normal", qty="1"), "price": "1.00", "product_id": "pid-cs"},
         ]
         csv_file = self.create_mock_manapool_csv("personal.csv", rows)
-        csv_pipeline.ingest_csv_batch(csv_file, box_label="TestBox-1", output_dir=self.test_dir)
+        csv_pipeline.ingest_csv_batch(csv_file, box_label="TESTBOX-1", output_dir=self.test_dir)
 
         reqs, unparsed = collection_pull.parse_decklist(["Deck", "3 Lightning Bolt", "1x Counterspell", "2 Missing Card", "???"])
         self.assertEqual(unparsed, ["???"])
@@ -1055,7 +1077,7 @@ class TestMTGInterimPipeline(unittest.TestCase):
         """Without ManaPool credentials the pull still deducts and writes a CSV of absolute quantities."""
         rows = [{**self.token_row("TESTP", "9", "Island", layout="normal", qty="5"), "product_id": "pid-island"}]
         csv_file = self.create_mock_manapool_csv("island.csv", rows)
-        csv_pipeline.ingest_csv_batch(csv_file, box_label="TestBox-1", output_dir=self.test_dir)
+        csv_pipeline.ingest_csv_batch(csv_file, box_label="TESTBOX-1", output_dir=self.test_dir)
 
         with patch.object(manapool_client, "is_configured", return_value=False):
             blocked = collection_pull.run_pull(
@@ -1093,7 +1115,7 @@ class TestMTGInterimPipeline(unittest.TestCase):
             {**self.token_row("TESTV", "3", "New Card", layout="normal", qty="1"), "price": "0.50", "product_id": "pid-new"},
         ]
         csv_file = self.create_mock_manapool_csv("preview.csv", rows)
-        csv_pipeline.ingest_csv_batch(csv_file, box_label="TestBox-1", output_dir=self.test_dir)
+        csv_pipeline.ingest_csv_batch(csv_file, box_label="TESTBOX-1", output_dir=self.test_dir)
 
         baseline = os.path.join(self.test_dir, "baseline.csv")
         with open(baseline, "w", newline="", encoding="utf-8") as f:
@@ -1119,7 +1141,7 @@ class TestMTGInterimPipeline(unittest.TestCase):
         """push_one_product only reads unless send=True, then POSTs one entry and reads back."""
         rows = [{**self.token_row("TESTO", "1", "One Card", layout="normal", qty="4"), "price": "0.15", "product_id": "8c454fe6-48a4-43cd-838b-b0aa6eb7ec11"}]
         csv_file = self.create_mock_manapool_csv("one.csv", rows)
-        csv_pipeline.ingest_csv_batch(csv_file, box_label="TestBox-1", output_dir=self.test_dir)
+        csv_pipeline.ingest_csv_batch(csv_file, box_label="TESTBOX-1", output_dir=self.test_dir)
         pid = rows[0]["product_id"]
 
         live = [{"inventory": {"quantity": 3, "price_cents": 15}}, {"inventory": {"quantity": 4, "price_cents": 15}}]
@@ -1146,7 +1168,7 @@ class TestMTGInterimPipeline(unittest.TestCase):
             {**self.token_row("TESTC", "3", "New Card", layout="normal", qty="1"), "price": "0.50", "product_id": "pid-new"},
         ]
         csv_file = self.create_mock_manapool_csv("changed.csv", rows)
-        csv_pipeline.ingest_csv_batch(csv_file, box_label="TestBox-1", output_dir=self.test_dir)
+        csv_pipeline.ingest_csv_batch(csv_file, box_label="TESTBOX-1", output_dir=self.test_dir)
         baseline = os.path.join(self.test_dir, "baseline_c.csv")
         with open(baseline, "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
@@ -1179,7 +1201,7 @@ class TestMTGInterimPipeline(unittest.TestCase):
             {**self.token_row("TESTZ", "2", "Spike Card", layout="normal", qty="1"), "price": "0.20", "product_id": "pid-spike"},
         ]
         csv_file = self.create_mock_manapool_csv("reprice.csv", rows)
-        csv_pipeline.ingest_csv_batch(csv_file, box_label="TestBox-1", output_dir=self.test_dir)
+        csv_pipeline.ingest_csv_batch(csv_file, box_label="TESTBOX-1", output_dir=self.test_dir)
         config = repricer.load_config()
         now = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
         feed = [
@@ -1272,7 +1294,7 @@ class TestMTGInterimPipeline(unittest.TestCase):
             {**self.token_row("TESTB1", "3", "Under Card", layout="normal", qty="2"), "product_id": "pid-under"},
         ]
         csv_file = self.create_mock_manapool_csv("audit.csv", rows)
-        csv_pipeline.ingest_csv_batch(csv_file, box_label="TestBox-1", output_dir=self.test_dir)
+        csv_pipeline.ingest_csv_batch(csv_file, box_label="TESTBOX-1", output_dir=self.test_dir)
         live = {"pid-over": 4, "pid-exact": 1, "pid-under": 0}
         with patch.object(audit, "AUDIT_DIR", self.test_dir), \
              patch.object(audit, "APPLIED_LOG", os.path.join(self.test_dir, "applied.csv")):
@@ -1306,7 +1328,7 @@ class TestMTGInterimPipeline(unittest.TestCase):
             {**self.token_row("TORD", "40", "Other Card", layout="normal", qty="2"), "product_id": "pid-other"},
         ]
         csv_file = self.create_mock_manapool_csv("orders_stock.csv", rows)
-        csv_pipeline.ingest_csv_batch(csv_file, box_label="TestBox-1", output_dir=self.test_dir)
+        csv_pipeline.ingest_csv_batch(csv_file, box_label="TESTBOX-1", output_dir=self.test_dir)
 
     def ledger_rows(self) -> dict:
         with db.get_db_cursor(commit=False) as cur:
@@ -1416,7 +1438,7 @@ class TestMTGInterimPipeline(unittest.TestCase):
 
         # Sheet lost: nothing left to pick, so the reprint comes from the ledger at today's location.
         with db.get_db_cursor() as cur:
-            cur.execute("UPDATE inventory SET box_label = 'MovedBox' WHERE manapool_product_id = 'pid-other';")
+            cur.execute("UPDATE inventory SET box_label = 'MOVEDBOX' WHERE manapool_product_id = 'pid-other';")
         empty = call(pull_list_optimizer.process_pick_routine, [order1, order2], source_type="api", commit=True)
         self.assertEqual(empty["status"], "empty")
         self.assertEqual(sorted(o["order_label"] for o in empty["already_picked"]), ["L-1", "L-2"])
@@ -1425,7 +1447,7 @@ class TestMTGInterimPipeline(unittest.TestCase):
         self.assertEqual((rep["total_cards"], rep["unallocated_count"]), (3, 1))
         self.assertEqual(stock(), {"pid-nf": 3, "pid-fo": 0, "pid-other": 0})  # reprint deducts nothing
         assert_sheet(self, rep["sheet_path"], contains=["PICK SHEET REPRINT (ALREADY DEDUCTED)",
-                                                        "this reprint changes nothing", "MovedBox", "Missing Card"])
+                                                        "this reprint changes nothing", "MOVEDBOX", "Missing Card"])
 
         # Shipped orders are no longer waiting: nothing to reprint.
         self.assertEqual(call(pull_list_optimizer.reprint_routine, [])["status"], "empty")
@@ -1478,18 +1500,18 @@ class TestMTGInterimPipeline(unittest.TestCase):
     def test_26_relocate_refuses_sections_that_would_merge(self):
         """A set with the same section label in two boxes is refused, and nothing moves."""
         rows = [self.token_row("TEST", "30", "Sol Ring", layout="normal")]
-        for box in ("TestBox-1", "TestBox-3"):  # sections are numbered per box: Sec-1 in both
+        for box in ("TESTBOX-1", "TESTBOX-3"):  # sections are numbered per box: Sec-1 in both
             csv_file = self.create_mock_manapool_csv(f"clash_{box}.csv", rows)
             csv_pipeline.ingest_csv_batch(csv_file, box, output_dir=self.test_dir)
         before = self.locations()
 
-        plan = csv_pipeline.plan_relocation("TEST", "TestBox-2")
+        plan = csv_pipeline.plan_relocation("TEST", "TESTBOX-2")
         self.assertEqual(plan["status"], "clash")
-        self.assertEqual(plan["clashes"], {"Sec-1": ["TestBox-1", "TestBox-3"]})
-        self.assertEqual(csv_pipeline.relocate_box("TEST", "TestBox-2")["status"], "clash")
+        self.assertEqual(plan["clashes"], {"Sec-1": ["TESTBOX-1", "TESTBOX-3"]})
+        self.assertEqual(csv_pipeline.relocate_box("TEST", "TESTBOX-2")["status"], "clash")
         # The database layer checks again inside its own transaction.
         with self.assertRaises(ValueError):
-            db.relocate_inventory("TEST", "TestBox-2")
+            db.relocate_inventory("TEST", "TESTBOX-2")
         self.assertEqual(self.locations(), before)
 
     def test_27_relocate_cli_and_tui_ask_only_set_and_box(self):
@@ -1500,22 +1522,22 @@ class TestMTGInterimPipeline(unittest.TestCase):
         import tui
 
         self.ingest_shuffle_set()
-        argv = ["csv_pipeline", "relocate", "--set", "test", "--target", "TestBox-2"]
+        argv = ["csv_pipeline", "relocate", "--set", "test", "--target", "TESTBOX-2"]
         out = io.StringIO()
         with patch.object(sys, "argv", argv), patch("builtins.input", return_value="n") as ask, \
              contextlib.redirect_stdout(out):
             csv_pipeline.main()
-        ask.assert_called_once_with("Move TEST to TestBox-2? (y/n): ")
+        ask.assert_called_once_with("Move TEST to TESTBOX-2? (y/n): ")
         self.assertIn("Move TEST: 2 sections, 3 rows, 9 copies", out.getvalue())
-        self.assertEqual(db.get_shelf_set_sections("TEST")[0]["box_label"], "TestBox-1")  # declined
+        self.assertEqual(db.get_shelf_set_sections("TEST")[0]["box_label"], "TESTBOX-1")  # declined
 
         with patch.object(sys, "argv", argv + ["--yes"]), patch("builtins.input") as ask, \
              contextlib.redirect_stdout(io.StringIO()):
             csv_pipeline.main()
         ask.assert_not_called()
-        self.assertEqual({s["box_label"] for s in db.get_shelf_set_sections("TEST")}, {"TestBox-2"})
+        self.assertEqual({s["box_label"] for s in db.get_shelf_set_sections("TEST")}, {"TESTBOX-2"})
 
-        with patch.object(sys, "argv", ["csv_pipeline", "relocate", "--set", "NOPE", "--target", "TestBox-2"]), \
+        with patch.object(sys, "argv", ["csv_pipeline", "relocate", "--set", "NOPE", "--target", "TESTBOX-2"]), \
              contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exit_:
             csv_pipeline.main()
         self.assertEqual(exit_.exception.code, 1)
@@ -1524,15 +1546,15 @@ class TestMTGInterimPipeline(unittest.TestCase):
         stdscr = MagicMock()
         stdscr.getmaxyx.return_value = (40, 120)
         with patch.object(tui, "curses"), patch.object(tui, "draw_header"), \
-             patch.object(tui, "prompt_input", side_effect=["test", "TestBox-3", "y"]) as prompt, \
+             patch.object(tui, "prompt_input", side_effect=["test", "TESTBOX-3", "y"]) as prompt, \
              patch.object(tui, "show_message_box") as box, patch("requests.Session.request") as http:
             tui.action_relocate_box(stdscr)
         self.assertEqual(prompt.call_count, 3)
-        self.assertEqual(prompt.call_args_list[2][0][1], "Move TEST to TestBox-3? (y/n)")
+        self.assertEqual(prompt.call_args_list[2][0][1], "Move TEST to TESTBOX-3? (y/n)")
         titles = [c[0][1] for c in box.call_args_list]
         self.assertEqual(titles, ["Confirm Relocation", "Relocation Complete"])
-        self.assertIn("Moved 3 rows of TEST to TestBox-3.", box.call_args_list[1][0][2])
-        self.assertEqual({s["box_label"] for s in db.get_shelf_set_sections("TEST")}, {"TestBox-3"})
+        self.assertIn("Moved 3 rows of TEST to TESTBOX-3.", box.call_args_list[1][0][2])
+        self.assertEqual({s["box_label"] for s in db.get_shelf_set_sections("TEST")}, {"TESTBOX-3"})
         http.assert_not_called()
 
         # An unknown set stops after the first question.

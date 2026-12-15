@@ -76,6 +76,7 @@ Run every command from the repository root.
    - `TOKENS` moves every token chunk (`TOKEN-1`, `TOKEN-2`, ...) from whatever box it is in. Token rows never move with their real set code.
    - Refused if the set has the same section label in two boxes (the move would merge two sections).
    - Local only: only `box_label` changes and nothing is sent to ManaPool. `config/set_box_map.csv` is not changed; later intake finds the set's new box from inventory.
+   - Box labels are always upper case: a box typed as `m20` (here, at the new-set prompt or as an intake override) is box `M20`, and the database refuses a lower-case label.
 
 5. **Order Pull List Optimizer (`station/pull_list_optimizer.py`)**:
    - Ingests ManaPool picklists either from **live ManaPool API** (`GET /seller/orders?needs_shipping=true`, every page) or local CSV exports (`picklist-*.csv`). Only line items are read from an order; buyer details are never stored or printed.
