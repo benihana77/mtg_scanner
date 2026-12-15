@@ -6,7 +6,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-from station import ROOT, collection_pull, db, manapool_client, mode, pull_list_optimizer
+from station import ROOT, collection_pull, db, manapool_client, mode, pick_sheet_pdf, pull_list_optimizer
+from tests.pdf_helpers import assert_sheet
 
 
 def env(value):
@@ -117,11 +118,10 @@ class TestDevFilesStayApart(unittest.TestCase):
                       "condition": "NM", "qty_to_pull": 1, "order_label": "L-1", "order_id": "id-1"}]
         for value, marked in (("dev", True), ("live", False)):
             with env(value):
+                self.assertEqual(pull_list_optimizer.build_pick_sheet(allocated, [])["dev"], marked)
                 path = pull_list_optimizer.generate_pick_sheet_file(allocated, [], output_dir=self.out)
-            with open(path, encoding="utf-8") as f:
-                text = f.read()
-            self.assertEqual(pull_list_optimizer.DEV_SHEET_WARNING in text, marked)
-            self.assertLessEqual(max(len(line) for line in text.splitlines()), pull_list_optimizer.SHEET_WIDTH)
+            banner = [pick_sheet_pdf.DEV_BANNER, pick_sheet_pdf.DEV_BANNER_NOTE]
+            assert_sheet(self, path, contains=banner if marked else [], absent=[] if marked else banner)
 
 
 if __name__ == "__main__":

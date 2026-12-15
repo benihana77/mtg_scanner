@@ -3,7 +3,7 @@
 Ingests ManaPool order picklists (either via API or picklist CSV exports),
 resolves physical storage coordinates (Box -> Set -> Section -> Index),
 sorts the pick sequence to eliminate warehouse backtracking,
-generates clipboard-ready printable pick sheets with [ ] checkboxes,
+generates printable PDF pick sheets (banded rows, bold rows for Qty > 1 or foil),
 and decrements inventory upon fulfillment.
 
 Live API orders are deducted when their sheet is built (ManaPool already took the sold
@@ -20,7 +20,6 @@ import datetime
 import os
 import re
 import sys
-import textwrap
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from psycopg2 import extras
@@ -28,10 +27,12 @@ from psycopg2 import extras
 from station import db
 from station import mode
 from station import manapool_client
+from station import pick_sheet_pdf
+from station import printing
 from station import scryfall_mirror
 
-SHEET_WIDTH = 80  # Characters per printed line (plain text on a Letter/A4 page)
-# First line of every pick or pull sheet printed in dev mode (station/mode.py).
+# First line of every plain-text pull sheet printed in dev mode (station/mode.py); PDF pick
+# sheets carry pick_sheet_pdf.DEV_BANNER instead.
 DEV_SHEET_WARNING = "*** DEV MODE: built from a development database. Do not pull cards from it. ***"
 
 LEDGER_MISSING = ("Order ledger table picked_orders is missing: run `python -m station.db` once. "
@@ -263,11 +264,9 @@ def generate_pick_sheet_file(
     title: str = "MANAPOOL FULFILLMENT PICK SHEET",
     name: str = "pick_sheet",
 ) -> str:
-    """Exports a printable pick sheet with [ ] checkboxes, at most SHEET_WIDTH characters wide.
+    """Exports a printable PDF pick sheet (`build_pick_sheet`, drawn by `pick_sheet_pdf`).
 
-    Each order is shown by its short key (A, B, ...) with a key-to-label list in the header,
-    so rows fit one printed line; card names are cut to the room that is left. The file name
-    carries the time, so a second sheet on the same day never replaces the first.
+    The file name carries the time, so a second sheet on the same day never replaces the first.
 
     Args:
         allocated (List[Dict[str, Any]]): Sorted allocated picks.
@@ -284,103 +283,103 @@ def generate_pick_sheet_file(
         name (str): File name prefix.
 
     Returns:
-        str: Absolute path to the generated pick sheet.
+        str: Absolute path to the generated pick sheet (.pdf).
     """
     os.makedirs(output_dir, exist_ok=True)
     now = datetime.datetime.now()
-    filepath = os.path.join(output_dir, f"{name}_{now:%Y-%m-%d_%H%M%S}.txt")
+    filepath = os.path.join(output_dir, f"{name}_{now:%Y-%m-%d_%H%M%S}.pdf")
     n = 1
     while os.path.exists(filepath):  # two sheets within one second
         n += 1
-        filepath = os.path.join(output_dir, f"{name}_{now:%Y-%m-%d_%H%M%S}_{n}.txt")
+        filepath = os.path.join(output_dir, f"{name}_{now:%Y-%m-%d_%H%M%S}_{n}.pdf")
 
-    total_cards = sum(p["qty_to_pull"] for p in allocated)
-    keys = {o["order_label"]: o["key"] for o in orders or []}
-    rule = "=" * SHEET_WIDTH
-
-    lines = [
-        rule,
-        title.center(SHEET_WIDTH).rstrip(),
-        rule,
-        f" Date:    {now:%Y-%m-%d %H:%M}",
-        f" Source:  {source_label}",
-        f" Total:   {total_cards} cards to pull across {len(allocated)} pick steps",
-        " Path:    Box > Set > Section > Index (token chunks: Box > Section > Index)",
-    ]
-    if stock_line:
-        lines += textwrap.wrap(stock_line, SHEET_WIDTH, initial_indent=" Stock:   ", subsequent_indent=" " * 10)
-    if mode.current_mode() == mode.DEV:
-        lines[1:1] = [DEV_SHEET_WARNING.center(SHEET_WIDTH).rstrip()]
-    key_width = max((len(k) for k in keys.values()), default=0)
-    for n, o in enumerate(orders or []):
-        counts = f"{o['cards']} cards" + (f", {o['missing']} MISSING" if o["missing"] else "")
-        lines.append(f" {'Orders:' if n == 0 else '':<8} {o['key']:<{key_width}}  {o['order_label']}  {counts}")
-    lines.append(rule)
-    for note in notes or []:
-        lines += textwrap.wrap(note, SHEET_WIDTH, initial_indent=" [!] ", subsequent_indent="     ")
-    if notes:
-        lines.append(rule)
-
-    finish = lambda foil: "FOIL" if foil else "NF"
-    order_col = ["Ord"] if keys else []
-    table_rows = [
-        [p["box_label"], p["set_code"], p["section_label"], f"{p['index_num']:03d}", p["name"],
-         p["collector_number"], finish(p["is_foil"]), p["qty_to_pull"]]
-        + ([keys.get(p["order_label"], "")] if keys else []) + ["[ ]"]
-        for p in allocated
-    ]
-    lines += _text_table(
-        ["Box", "Set", "Sec", "Idx", "Card Name", "Num", "Fin", "Qty"] + order_col + ["Done"],
-        table_rows, name_col=4, right={3, 5, 7},
-    )
-
-    if unallocated:
-        lines += ["", rule, " [!] OUT OF STOCK / NOT ALLOCATED (needs attention):", rule]
-        lines += _text_table(
-            ["Card Name", "Set", "Num", "Fin", "Missing"] + order_col,
-            [[u["Description"], u["Set"], u["Number"], finish(u["is_foil"]), u["missing_qty"]]
-             + ([keys.get(u.get("order_label"), "")] if keys else []) for u in unallocated],
-            name_col=0, right={2, 4},
-        )
-
-    if already_picked:
-        lines += ["", rule, " ALREADY PICKED: deducted earlier, not on this sheet (lost? reprint from [3])", rule]
-        lines += _text_table(
-            ["Order", "Deducted at"],
-            [[o["order_label"], f"{o['picked_at']:%Y-%m-%d %H:%M}"] for o in already_picked],
-        )
-
-    lines.append(rule)
-    with open(filepath, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
-
+    sheet = build_pick_sheet(allocated, unallocated, source_label=source_label, already_picked=already_picked,
+                             notes=notes, orders=orders, stock_line=stock_line, title=title, now=now)
+    pick_sheet_pdf.render(sheet, filepath)
     return os.path.abspath(filepath)
 
 
-def _text_table(
-    headers: List[str],
-    rows: List[List[Any]],
-    name_col: Optional[int] = None,
-    right: Iterable[int] = (),
-) -> List[str]:
-    """Plain-text table lines: columns as wide as their widest cell, two spaces apart.
+def build_pick_sheet(
+    allocated: List[Dict[str, Any]],
+    unallocated: List[Dict[str, Any]],
+    source_label: str = "ManaPool",
+    already_picked: Optional[List[Dict[str, Any]]] = None,
+    notes: Optional[List[str]] = None,
+    orders: Optional[List[Dict[str, Any]]] = None,
+    stock_line: Optional[str] = None,
+    title: str = "MANAPOOL FULFILLMENT PICK SHEET",
+    now: Optional[datetime.datetime] = None,
+) -> Dict[str, Any]:
+    """The contents of a pick sheet as data, for `pick_sheet_pdf.render`.
 
-    The `name_col` column gets whatever is left of SHEET_WIDTH and longer values are cut,
-    so the table fits a printed page. Columns in `right` are right-aligned.
+    Picks are listed in walk order as Box, Set, Sec, Qty, Card Name, Num, Fin and, for live
+    API orders, Ord: the order's short key (A, B, ...), with a key-to-label legend in the
+    header. A row is bold when it pulls more than one copy or a foil, so neither is missed.
+
+    Args: as `generate_pick_sheet_file`; `now` is the time printed on the sheet.
+
+    Returns:
+        Dict[str, Any]: 'title', 'dev', 'footer', 'info' [(label, text, bold)], 'orders' (legend
+            lines), 'notes', 'tables' [{'heading', 'columns', 'align', 'fit', 'rows'}], each row
+            {'cells', 'bold'}.
     """
-    cells = [[str(c) for c in r] for r in rows]
-    widths = [max([len(h)] + [len(r[i]) for r in cells]) for i, h in enumerate(headers)]
-    if name_col is not None:
-        room = SHEET_WIDTH - 2 * (len(headers) - 1) - sum(w for i, w in enumerate(widths) if i != name_col)
-        widths[name_col] = max(len(headers[name_col]), min(widths[name_col], room))
-    right = set(right)
+    now = now or datetime.datetime.now()
+    keys = {o["order_label"]: o["key"] for o in orders or []}
+    total_cards = sum(p["qty_to_pull"] for p in allocated)
+    info = [
+        ("Date", f"{now:%Y-%m-%d %H:%M}", False),
+        ("Source", source_label, False),
+        ("Total", f"{total_cards} cards to pull across {len(allocated)} pick steps", False),
+        ("Path", "Box > Set > Section (token chunks: Box > Section)", False),
+    ]
+    if stock_line:
+        info.append(("Stock", stock_line, True))
+    legend = [f"{o['key']}  {o['order_label']}  {o['cards']} cards" + (f", {o['missing']} MISSING" if o["missing"] else "")
+              for o in orders or []]
 
-    def line(row: List[str]) -> str:
-        return "  ".join(
-            c[:w].rjust(w) if i in right else c[:w].ljust(w) for i, (c, w) in enumerate(zip(row, widths))
-        ).rstrip()
+    finish = lambda foil: "FOIL" if foil else "NF"
+    order_col = ["Ord"] if keys else []
+    order_cell = lambda label: [keys.get(label, "")] if keys else []
+    tables = [{
+        "heading": None,
+        "columns": ["Box", "Set", "Sec", "Qty", "Card Name", "Num", "Fin"] + order_col,
+        "align": ["L", "L", "L", "C", "L", "R", "L"] + ["C"] * len(order_col),
+        "fit": 4,
+        "rows": [{"cells": [p["box_label"], p["set_code"], p["section_label"], p["qty_to_pull"], p["name"],
+                            p["collector_number"], finish(p["is_foil"])] + order_cell(p["order_label"]),
+                  "bold": p["qty_to_pull"] > 1 or bool(p["is_foil"])}
+                 for p in allocated],
+    }]
+    if unallocated:
+        tables.append({
+            "heading": "[!] OUT OF STOCK / NOT ALLOCATED (needs attention)",
+            "columns": ["Set", "Missing", "Card Name", "Num", "Fin"] + order_col,
+            "align": ["L", "C", "L", "R", "L"] + ["C"] * len(order_col),
+            "fit": 2,
+            "rows": [{"cells": [u["Set"], u["missing_qty"], u["Description"], u["Number"], finish(u["is_foil"])]
+                               + order_cell(u.get("order_label")),
+                      "bold": u["missing_qty"] > 1 or bool(u["is_foil"])}
+                     for u in unallocated],
+        })
+    if already_picked:
+        tables.append({
+            "heading": "ALREADY PICKED: deducted earlier, not on this sheet (lost? reprint from [3])",
+            "columns": ["Order", "Deducted at"],
+            "align": ["L", "L"],
+            "fit": None,
+            "rows": [{"cells": [o["order_label"], f"{o['picked_at']:%Y-%m-%d %H:%M}"], "bold": False}
+                     for o in already_picked],
+        })
 
-    return [line(headers), "  ".join("-" * w for w in widths)] + [line(r) for r in cells]
+    return {
+        "title": title,
+        "dev": mode.current_mode() == mode.DEV,
+        "footer": f"{title}  {now:%Y-%m-%d %H:%M}",
+        "info": info,
+        "orders": legend,
+        "notes": list(notes or []),
+        "tables": tables,
+    }
 
 
 def ledger_exists() -> bool:
@@ -767,8 +766,15 @@ def main():
     parser.add_argument("--order", dest="orders", action="append",
                         help="Only this order label (repeatable); default every order waiting to ship")
     parser.add_argument("--output-dir", default=mode.EXPORTS_DIR, help="Directory for generated pick sheet")
+    parser.add_argument("--print", dest="send_to_printer", action="store_true",
+                        help=f"Send the sheet to the printer named by {printing.PRINTER_ENV} in .env")
 
     args = parser.parse_args()
+
+    def send(path: str) -> None:
+        if args.send_to_printer:
+            ok, message = printing.print_file(path)
+            print(message, file=sys.stdout if ok else sys.stderr)
 
     if args.reprint:
         res = reprint_routine(output_dir=args.output_dir)
@@ -778,6 +784,7 @@ def main():
             for o in res["orders"]:
                 print(f"  {o['key']}  Order {o['order_label']}: {o['cards']} cards")
             print(f"Reprinted Pick Sheet (already deducted): {res['sheet_path']}")
+            send(res["sheet_path"])
         else:
             print(res["message"])
         return
@@ -804,6 +811,7 @@ def main():
             print(f"  {o['key']}  Order {o['order_label']}: {o['cards']} cards" + (f", {o['missing']} MISSING" if o["missing"] else ""))
         print(f"Cards to Pull: {res['total_cards']} across {res['total_allocated']} pick steps.")
         print(f"Printable Pick Sheet: {res['sheet_path']}")
+        send(res["sheet_path"])
         if res["unallocated_count"] > 0:
             print(f"WARNING: {res['unallocated_count']} items could not be allocated from stock.")
         if res["committed"]:

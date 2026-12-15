@@ -19,6 +19,7 @@ mtg_scanner/
 │   ├── intake_sheet.py    #   Intake sheets: one set's ManaPool catalog CSV, priced, to count
 │   ├── csv_pipeline.py    #   Intake, relocation, inventory listing
 │   ├── pull_list_optimizer.py, collection_pull.py  # Order picking, personal pulls
+│   ├── pick_sheet_pdf.py, printing.py              # PDF pick sheets, sending them to the printer
 │   ├── stock_check.py                              # Nightly check: database vs ManaPool quantities
 │   ├── repricer.py, audit.py                       # Pricing, physical audits
 │   └── import_live_inventory.py                    # Full rebuild from a ManaPool export (rare)
@@ -80,7 +81,8 @@ Run every command from the repository root.
    - Ingests ManaPool picklists either from **live ManaPool API** (`GET /seller/orders?needs_shipping=true`, every page) or local CSV exports (`picklist-*.csv`). Only line items are read from an order; buyer details are never stored or printed.
    - Resolves order lines through the Scryfall mirror (same rules as intake), matching foil to foil, and physical coordinates: `Box -> Set -> Section -> Index` (token chunks: `Box -> Section -> Index`).
    - **Zero-Backtracking Path Optimization**: Sorts the picking sequence sequentially along the warehouse walking route.
-   - Generates printable pick sheets (`exports/pick_sheet_<date>_<time>.txt`, so a second sheet the same day never replaces the first) with `[ ]` checkboxes for clipboard picking. Every line fits 80 characters, so each pick prints on one line: orders are shown by a short letter (`A`, `B`, ...) listed with its full order label in the header, and long card names are cut to fit. The header's `Stock:` line says whether the sheet's picks were deducted.
+   - Generates printable PDF pick sheets (`exports/pick_sheet_<date>_<time>.pdf`, so a second sheet the same day never replaces the first; drawn by `station/pick_sheet_pdf.py`). US Letter portrait, 10 pt, columns `Box · Set · Sec · Qty · Card Name · Num · Fin · Ord`. Every other row is shaded light gray so a row reads across the page, and a row that pulls more than one copy or a foil is bold. Orders are shown by a short letter (`A`, `B`, ...) listed with its full order label in the header; card names print in full (a name too long for its cell is set smaller). The column header repeats on every page, with "Page n of N" in the footer. The header's `Stock:` line (bold) says whether the sheet's picks were deducted. Dev-mode sheets carry a black "DEV — NOT REAL ORDERS" banner on every page.
+   - **Printing.** After building a sheet, TUI [3] asks "Print now?" (default yes; no in dev mode) and sends it one-sided to the printer named by `SHEET_PRINTER` in `.env` (`station/printing.py`, through CUPS `lp`). The CLI prints with `--print`. If printing fails, the PDF is still saved.
    - **Live orders are deducted when their sheet is built.** ManaPool already took the sold copies off the listing at the sale, so the database follows right away and nothing needs confirming after pulling and packing. The deduction happens first and the sheet is written only after it succeeds. `--preview` builds a sheet without deducting (marked "NOT deducted").
    - **Each live order is deducted once.** A deduction records the order in the `picked_orders` ledger in the same transaction. Recorded orders are left off later sheets (listed as "already picked") and are never deducted again.
    - **Reprint.** A lost sheet is rebuilt from the ledger for deducted orders still waiting to ship (`--reprint`, or TUI [3] offers it when it lists already-picked orders). Each pick is shown where its row is now; nothing is deducted again.
@@ -164,6 +166,9 @@ MANAPOOL_API_TOKEN=mpat_your_token_here
 
 # Optional: live (default when unset) or dev; see "Development Mode" below
 MTG_MODE=live
+
+# Optional: CUPS printer for pick sheets (`lpstat -p` lists the names)
+SHEET_PRINTER=Brother_HL_L2340D_series
 ```
 
 ### 4. Launch the Curses TUI
@@ -272,6 +277,7 @@ python -m station.csv_pipeline list --box M1
 python -m station.pull_list_optimizer --api
 python -m station.pull_list_optimizer --api --order 750676-2640391   # only this order (repeatable)
 python -m station.pull_list_optimizer --api --preview                # look only: nothing deducted
+python -m station.pull_list_optimizer --api --print                  # also send the sheet to SHEET_PRINTER
 
 # Lost sheet: reprint deducted orders still waiting to ship (deducts nothing)
 python -m station.pull_list_optimizer --reprint
@@ -287,8 +293,8 @@ python -m station.pull_list_optimizer picklist-<date>.csv --commit
 ### Fulfilling an Order
 ManaPool lowers the live quantity as soon as an order is placed. The database follows when the order's pick sheet is built. Until then, anything that pushes database totals would list the sold copy again.
 
-1. **Pick sheet.** TUI [3] (or `python -m station.pull_list_optimizer --api`). It deducts the sheet's orders as it builds the sheet; there is nothing to confirm afterwards. Print `exports/pick_sheet_<date>_<time>.txt`. Orders deducted earlier are listed as "already picked", not as picks; if that sheet was lost, answer `y` when [3] offers to reprint it. Lines marked missing are not in stock: find the card or cancel that item on ManaPool (the missing lines were not deducted).
-2. **Pull and pack.** Walk the sheet and tick each card off.
+1. **Pick sheet.** TUI [3] (or `python -m station.pull_list_optimizer --api`). It deducts the sheet's orders as it builds the sheet; there is nothing to confirm afterwards. Answer `y` to "Print now?" (or print `exports/pick_sheet_<date>_<time>.pdf` yourself). Orders deducted earlier are listed as "already picked", not as picks; if that sheet was lost, answer `y` when [3] offers to reprint it. Lines marked missing are not in stock: find the card or cancel that item on ManaPool (the missing lines were not deducted).
+2. **Pull and pack.** Walk the sheet top to bottom; bold rows pull more than one copy or a foil.
 3. **Ship and mark shipped on ManaPool.** Once marked shipped, the order leaves the `needs_shipping` list.
 4. **Check (automatic).** The nightly stock check confirms the database still matches ManaPool; the TUI header turns red if not, and [7] lists the products. If an order is cancelled after its sheet was built, put the card back and count it with the physical audit (`python -m station.audit generate`, then `apply`); until then the check shows it as ManaPool higher.
 

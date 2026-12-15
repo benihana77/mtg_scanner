@@ -28,6 +28,7 @@ from station import csv_pipeline
 from station import intake_sheet
 from station import manapool_client
 from station import mode
+from station import printing
 from station import pull_list_optimizer
 from station import repricer
 from station import scryfall_mirror
@@ -542,6 +543,7 @@ def action_run_picklist(stdscr, use_api: bool = False) -> None:
     if use_api:
         lines.append("Next: pull, pack, ship and mark shipped on ManaPool. Nothing to confirm here.")
     show_paged_message(stdscr, "Pick Sheet Ready", lines)
+    offer_print(stdscr, res["sheet_path"])
     if use_api:
         offer_reprint(stdscr, res)
         return
@@ -581,6 +583,19 @@ def offer_reprint(stdscr, res: Dict[str, Any]) -> None:
     lines += [f"  {o['key']}  {o['order_label']}: {o['cards']} cards" for o in rep["orders"]]
     lines += [f"[!] {n}" for n in rep.get("notes", [])]
     show_paged_message(stdscr, "Sheet Reprinted", lines)
+    offer_print(stdscr, rep["sheet_path"])
+
+
+def offer_print(stdscr, path: str) -> None:
+    """Offers to send a pick sheet to the printer (SHEET_PRINTER in .env); dev mode defaults to no."""
+    default = "n" if mode.current_mode() == mode.DEV else "y"
+    if prompt_input(stdscr, "Print now? (y/n)", default).strip().lower() not in ("y", "yes"):
+        return
+    ok, message = printing.print_file(path)
+    if ok:
+        show_message_box(stdscr, "Printing", [message])
+    else:
+        show_message_box(stdscr, "Not Printed", [message, f"The sheet is saved: {path}"])
 
 
 def action_browse_inventory(stdscr) -> None:
