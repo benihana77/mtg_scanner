@@ -33,6 +33,8 @@ from station import audit
 from station import repricer
 from unittest.mock import MagicMock, patch
 
+from tests.pdf_helpers import assert_sheet
+
 
 def fake_orders_api(orders: list, page_size: int = 1):
     """requests.request stand-in for GET /seller/orders (cursor-paged) and GET /seller/orders/{id}.
@@ -1376,10 +1378,7 @@ class TestMTGInterimPipeline(unittest.TestCase):
         sheet = run([order1, order2, order3])
         self.assertEqual([o["order_label"] for o in sheet["orders"]], ["L-2", "L-3"])
         self.assertEqual([o["order_label"] for o in sheet["already_picked"]], ["L-1"])
-        with open(sheet["sheet_path"], encoding="utf-8") as f:
-            text = f.read()
-        self.assertIn("ALREADY PICKED", text)
-        self.assertIn("L-1", text)
+        assert_sheet(self, sheet["sheet_path"], contains=["ALREADY PICKED", "L-1"])
         pull_list_optimizer.commit_sheet(sheet, ["L-2"])
         self.assertEqual(sheet["orders_deducted"], ["L-2"])
         self.assertEqual(stock(), {"pid-nf": 2, "pid-fo": 0, "pid-other": 2})
@@ -1406,15 +1405,14 @@ class TestMTGInterimPipeline(unittest.TestCase):
                 return fn(output_dir=self.test_dir, **kwargs)
 
         preview = call(pull_list_optimizer.process_pick_routine, [order1], source_type="api")
-        with open(preview["sheet_path"], encoding="utf-8") as f:
-            self.assertIn("NOT deducted (preview only)", f.read())
+        assert_sheet(self, preview["sheet_path"], contains=["NOT deducted (preview only)"])
 
         built = call(pull_list_optimizer.process_pick_routine, [order1, order2], source_type="api", commit=True)
         self.assertEqual(sorted(built["orders_deducted"]), ["L-1", "L-2"])
         self.assertEqual(stock(), {"pid-nf": 3, "pid-fo": 0, "pid-other": 0})
         self.assertNotEqual(built["sheet_path"], preview["sheet_path"])  # same day, no overwrite
-        with open(built["sheet_path"], encoding="utf-8") as f:
-            self.assertIn("Deducted from inventory when this sheet was built; 2 orders recorded", f.read())
+        assert_sheet(self, built["sheet_path"],
+                     contains=["Deducted from inventory when this sheet was built; 2 orders recorded"])
 
         # Sheet lost: nothing left to pick, so the reprint comes from the ledger at today's location.
         with db.get_db_cursor() as cur:
@@ -1426,12 +1424,8 @@ class TestMTGInterimPipeline(unittest.TestCase):
         self.assertEqual(rep["status"], "success")
         self.assertEqual((rep["total_cards"], rep["unallocated_count"]), (3, 1))
         self.assertEqual(stock(), {"pid-nf": 3, "pid-fo": 0, "pid-other": 0})  # reprint deducts nothing
-        with open(rep["sheet_path"], encoding="utf-8") as f:
-            text = f.read()
-        self.assertIn("PICK SHEET REPRINT (ALREADY DEDUCTED)", text)
-        self.assertIn("this reprint changes nothing", text)
-        self.assertIn("MovedBox", text)
-        self.assertIn("Missing Card", text)
+        assert_sheet(self, rep["sheet_path"], contains=["PICK SHEET REPRINT (ALREADY DEDUCTED)",
+                                                        "this reprint changes nothing", "MovedBox", "Missing Card"])
 
         # Shipped orders are no longer waiting: nothing to reprint.
         self.assertEqual(call(pull_list_optimizer.reprint_routine, [])["status"], "empty")
