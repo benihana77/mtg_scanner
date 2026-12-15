@@ -28,6 +28,7 @@ from station import csv_pipeline
 from station import intake_sheet
 from station import manapool_client
 from station import mode
+from station import packing_slip
 from station import printing
 from station import pull_list_optimizer
 from station import repricer
@@ -543,7 +544,7 @@ def action_run_picklist(stdscr, use_api: bool = False) -> None:
     if use_api:
         lines.append("Next: pull, pack, ship and mark shipped on ManaPool. Nothing to confirm here.")
     show_paged_message(stdscr, "Pick Sheet Ready", lines)
-    offer_print(stdscr, res["sheet_path"])
+    offer_print(stdscr, res["sheet_path"], res.get("orders"))
     if use_api:
         offer_reprint(stdscr, res)
         return
@@ -583,19 +584,29 @@ def offer_reprint(stdscr, res: Dict[str, Any]) -> None:
     lines += [f"  {o['key']}  {o['order_label']}: {o['cards']} cards" for o in rep["orders"]]
     lines += [f"[!] {n}" for n in rep.get("notes", [])]
     show_paged_message(stdscr, "Sheet Reprinted", lines)
-    offer_print(stdscr, rep["sheet_path"])
+    offer_print(stdscr, rep["sheet_path"], rep.get("orders"))
 
 
-def offer_print(stdscr, path: str) -> None:
-    """Offers to send a pick sheet to the printer (SHEET_PRINTER in .env); dev mode defaults to no."""
+def offer_print(stdscr, path: str, orders: Optional[List[Dict[str, Any]]] = None) -> None:
+    """Offers to print a pick sheet, then its orders' packing slips (SHEET_PRINTER in .env).
+
+    Dev mode defaults to no (and prints no slips). Slips print only after the sheet did.
+    """
     default = "n" if mode.current_mode() == mode.DEV else "y"
     if prompt_input(stdscr, "Print now? (y/n)", default).strip().lower() not in ("y", "yes"):
         return
     ok, message = printing.print_file(path)
-    if ok:
-        show_message_box(stdscr, "Printing", [message])
-    else:
-        show_message_box(stdscr, "Not Printed", [message, f"The sheet is saved: {path}"])
+    lines = [message] if ok else [message, f"The sheet is saved: {path}"]
+    slips = [(o.get("order_id"), o["key"]) for o in orders or [] if o.get("order_id")]
+    if ok and slips:
+        slips_ok, slips_message = packing_slip.print_slips(slips)
+        lines.append(slips_message)
+        if not slips_ok:
+            lines.append("Print the slips again with: python -m station.packing_slip")
+        ok = slips_ok
+    elif slips:
+        lines.append("Packing slips not printed (the sheet did not print).")
+    show_message_box(stdscr, "Printing" if ok else "Not All Printed", lines)
 
 
 def action_browse_inventory(stdscr) -> None:

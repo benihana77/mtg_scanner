@@ -27,6 +27,7 @@ from psycopg2 import extras
 from station import db
 from station import mode
 from station import manapool_client
+from station import packing_slip
 from station import pick_sheet_pdf
 from station import printing
 from station import scryfall_mirror
@@ -530,14 +531,17 @@ def summarize_orders(
     """Per-order totals for a sheet, in first-seen (walk) order.
 
     Each entry has the order's short sheet key ('A', 'B', ... 'Z', 'AA', ...), order_label,
-    cards to pull and cards missing.
+    order_id (None for picklist CSV lines), cards to pull and cards missing.
     """
     orders: Dict[str, Dict[str, Any]] = {}
     for p in allocated:
-        orders.setdefault(p["order_label"], {"order_label": p["order_label"], "cards": 0, "missing": 0})["cards"] += p["qty_to_pull"]
+        o = orders.setdefault(p["order_label"], {"order_label": p["order_label"], "order_id": p.get("order_id"),
+                                                 "cards": 0, "missing": 0})
+        o["cards"] += p["qty_to_pull"]
     for u in unallocated:
         label = u.get("order_label", "")
-        orders.setdefault(label, {"order_label": label, "cards": 0, "missing": 0})["missing"] += u["missing_qty"]
+        o = orders.setdefault(label, {"order_label": label, "order_id": u.get("order_id"), "cards": 0, "missing": 0})
+        o["missing"] += u["missing_qty"]
     return [{"key": order_key(n), **o} for n, o in enumerate(orders.values())]
 
 
@@ -767,13 +771,19 @@ def main():
                         help="Only this order label (repeatable); default every order waiting to ship")
     parser.add_argument("--output-dir", default=mode.EXPORTS_DIR, help="Directory for generated pick sheet")
     parser.add_argument("--print", dest="send_to_printer", action="store_true",
-                        help=f"Send the sheet to the printer named by {printing.PRINTER_ENV} in .env")
+                        help=f"Send the sheet, then its orders' packing slips, to the printer named by "
+                             f"{printing.PRINTER_ENV} in .env")
 
     args = parser.parse_args()
 
-    def send(path: str) -> None:
-        if args.send_to_printer:
-            ok, message = printing.print_file(path)
+    def send(path: str, orders: Optional[List[Dict[str, Any]]] = None) -> None:
+        if not args.send_to_printer:
+            return
+        ok, message = printing.print_file(path)
+        print(message, file=sys.stdout if ok else sys.stderr)
+        slips = [(o.get("order_id"), o["key"]) for o in orders or [] if o.get("order_id")]
+        if ok and slips:
+            ok, message = packing_slip.print_slips(slips)
             print(message, file=sys.stdout if ok else sys.stderr)
 
     if args.reprint:
@@ -784,7 +794,7 @@ def main():
             for o in res["orders"]:
                 print(f"  {o['key']}  Order {o['order_label']}: {o['cards']} cards")
             print(f"Reprinted Pick Sheet (already deducted): {res['sheet_path']}")
-            send(res["sheet_path"])
+            send(res["sheet_path"], res["orders"])
         else:
             print(res["message"])
         return
@@ -811,7 +821,7 @@ def main():
             print(f"  {o['key']}  Order {o['order_label']}: {o['cards']} cards" + (f", {o['missing']} MISSING" if o["missing"] else ""))
         print(f"Cards to Pull: {res['total_cards']} across {res['total_allocated']} pick steps.")
         print(f"Printable Pick Sheet: {res['sheet_path']}")
-        send(res["sheet_path"])
+        send(res["sheet_path"], res["orders"])
         if res["unallocated_count"] > 0:
             print(f"WARNING: {res['unallocated_count']} items could not be allocated from stock.")
         if res["committed"]:
