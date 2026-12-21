@@ -7,13 +7,15 @@ Base price for each listing (settings in config/repricer.toml):
     raised to the market anchor, never undercut, so repeated runs cannot ratchet it down.
 
 A change is applied automatically unless it exceeds BOTH review limits (percent and dollars);
-those go to a review list. Risers (lowest listing far above market, supply draining, or market
+those go to a review list. Changes left undecided (or seen in a preview) are saved in the review
+queue (price_reviews.py); `reviews --decide` or the TUI's [V] settles them later. Risers (lowest listing far above market, supply draining, or market
 climbing within the window) use the same formula and are flagged in the report.
 
 Commands:
     python -m station.repricer snapshot            # nightly: record price history, never changes prices
     python -m station.repricer sync [--apply]      # compare live ManaPool prices with the database
     python -m station.repricer run [--preview]     # reprice: drift check, plan, review, push, verify
+    python -m station.repricer reviews [--decide]  # list / decide the saved price reviews
     python -m station.repricer pins | pin ... | unpin ...
 
 The repricer refuses to push while live ManaPool prices differ from the database
@@ -35,6 +37,7 @@ from tabulate import tabulate
 from station import db
 from station import mode
 from station import manapool_client
+from station import price_reviews
 from station import CONFIG_DIR
 
 CONFIG_PATH = os.path.join(CONFIG_DIR, "repricer.toml")
@@ -101,6 +104,18 @@ def base_price_cents(low: Optional[int], market: Optional[int], config: Dict[str
     adjusted = Decimal(max(anchors)) * (1 + Decimal(str(config["pricing"]["adjustment_pct"])) / 100)
     cents = int(adjusted.quantize(Decimal("1"), ROUND_HALF_UP))
     return max(cents, _cents(config["pricing"]["floor"]))
+
+
+def target_price(listed: Optional[int], low: Optional[int], market: Optional[int],
+                 config: Dict[str, Any]) -> Tuple[Optional[int], str]:
+    """(target cents or None without market data, note) for one listing.
+
+    The lowest NM listing may be our own: undercutting it would ratchet our price down every
+    run. If it equals our price, hold the price unless the market anchor alone is higher.
+    """
+    if low is not None and low == listed:
+        return max(listed, base_price_cents(None, market, config) or 0), "own listing is the lowest"
+    return base_price_cents(low, market, config), ""
 
 
 def needs_review(current: Optional[int], target: int, config: Dict[str, Any]) -> bool:
@@ -197,6 +212,24 @@ def load_history_starts(window_days: int) -> Dict[str, Dict[str, Any]]:
     with db.get_db_cursor(commit=False) as cur:
         cur.execute(query, (window_days,))
         return {r["scryfall_id"]: dict(r) for r in cur.fetchall()}
+
+
+def load_references(products: List[Dict[str, Any]], history_starts: Dict[str, Dict[str, Any]],
+                    config: Dict[str, Any]) -> Dict[str, int]:
+    """product_id -> price to measure a week's movement from.
+
+    This is what the formula gave for the market data at the start of the window
+    (`load_history_starts`); callers overlay prices approved since (`price_reviews.approved_since`).
+    """
+    refs: Dict[str, int] = {}
+    for p in products:
+        h = history_starts.get(p["scryfall_id"])
+        if h and not p["is_combo"]:
+            finish = "foil" if p["is_foil"] else "normal"
+            base = base_price_cents(_cents(h[f"low_price_{finish}"]), _cents(h[f"market_price_{finish}"]), config)
+            if base is not None:
+                refs[p["product_id"]] = base
+    return refs
 
 
 def set_listed_prices(prices: Dict[str, int]) -> None:
@@ -338,13 +371,7 @@ def plan_reprice(
         row = feed.get(p["scryfall_id"])
         low, market = feed_prices(row, p["is_foil"])
         item.update({"low": low, "market": market})
-        if low is not None and low == p["listed_cents"]:
-            # The lowest NM listing may be our own: undercutting it would ratchet our price down
-            # every run. Hold the price unless the market anchor alone is higher.
-            target = max(p["listed_cents"], base_price_cents(None, market, config) or 0)
-            item["reason"] = "own listing is the lowest"
-        else:
-            target = base_price_cents(low, market, config)
+        target, item["reason"] = target_price(p["listed_cents"], low, market, config)
         if target is None:
             plan.append({**item, "status": "skipped", "reason": "no market data"})
             continue
@@ -364,12 +391,12 @@ def plan_reprice(
 
 
 def write_report(plan: List[Dict[str, Any]], decisions: Dict[str, Optional[int]], header: List[str],
-                 output_dir: str = mode.EXPORTS_DIR) -> Tuple[str, str]:
+                 output_dir: str = mode.EXPORTS_DIR, prefix: str = "reprice") -> Tuple[str, str]:
     """Writes the run report (.txt) and a full CSV of every planned price."""
     os.makedirs(output_dir, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    txt_path = os.path.join(output_dir, f"reprice_{stamp}.txt")
-    csv_path = os.path.join(output_dir, f"reprice_{stamp}.csv")
+    txt_path = os.path.join(output_dir, f"{prefix}_{stamp}.txt")
+    csv_path = os.path.join(output_dir, f"{prefix}_{stamp}.csv")
 
     def table(items: List[Dict[str, Any]], extra: Optional[Callable[[Dict[str, Any]], str]] = None) -> str:
         if not items:
@@ -391,7 +418,7 @@ def write_report(plan: List[Dict[str, Any]], decisions: Dict[str, Optional[int]]
 
     def decision_note(i: Dict[str, Any]) -> str:
         if i["product_id"] not in decisions:
-            return "not reviewed"
+            return i.get("review_reason") or "not reviewed"
         d = decisions[i["product_id"]]
         return "rejected" if d is None else f"accepted {_fmt(d)}"
 
@@ -434,7 +461,8 @@ def run_reprice(
 
     Args:
         review: Called with the over-limit items; returns product_id -> accepted cents or None
-            (rejected). Items left out are not changed. None = reject every review item.
+            (rejected). Items left out are not changed and wait in the review queue.
+            None = leave every review item for later.
         confirm: Called with summary lines before pushing; must return True to push.
             None = push without asking.
         preview: Plan and report only; never pushes (runs even if prices have drifted).
@@ -455,7 +483,8 @@ def run_reprice(
         return result
 
     as_of, feed = load_feed(config)
-    plan = plan_reprice(load_products(), feed, load_pins(), load_history_starts(config["risers"]["window_days"]), config,
+    history = load_history_starts(config["risers"]["window_days"])
+    plan = plan_reprice(load_products(), feed, load_pins(), history, config,
                         not_listed={p["product_id"] for p in drift["not_listed"]})
     summary = summarize(plan)
     result.update({"plan": plan, "summary": summary, "feed_as_of": as_of})
@@ -463,7 +492,7 @@ def run_reprice(
     review_items = [i for i in plan if i["status"] == "review"]
     decisions: Dict[str, Optional[int]] = {}
     if review_items and not preview:
-        decisions = review(review_items) if review else {i["product_id"]: None for i in review_items}
+        decisions = review(review_items) if review else {}
     result["decisions"] = decisions
 
     changes = {i["product_id"]: i["target_cents"] for i in plan if i["status"] == "auto"}
@@ -482,9 +511,8 @@ def run_reprice(
     ]
     result["txt_path"], result["csv_path"] = write_report(plan, decisions, header, output_dir)
     result["header"] = header
-    if preview or not changes:
-        return result
-    if confirm is not None and not confirm(header):
+    if preview or not changes or (confirm is not None and not confirm(header)):
+        result["queued"] = _queue_reviews(plan, history, decisions, {}, config)
         return result
 
     pushed, errors = manapool_client.push_prices(changes)
@@ -494,7 +522,143 @@ def run_reprice(
     result["mismatches"] = [pid for pid in changes if pid not in verified]
     set_listed_prices(verified)
     result["applied"] = verified
+    result["queued"] = _queue_reviews(plan, history, decisions, verified, config)
     return result
+
+
+def _queue_reviews(plan: List[Dict[str, Any]], history_starts: Dict[str, Dict[str, Any]],
+                   decisions: Dict[str, Optional[int]], applied: Dict[str, int],
+                   config: Dict[str, Any]) -> Optional[int]:
+    """Records a run's decisions and saves its undecided reviews.
+
+    A price accepted but not pushed (push declined, failed or unverified) stays pending.
+
+    Returns:
+        Optional[int]: Reviews saved for later, or None if the queue table does not exist yet.
+    """
+    if not price_reviews.is_ready():
+        return None
+    items = [{**i, "review_reason": price_reviews.change_reason(i["listed_cents"], i["target_cents"], None, config)}
+             for i in plan if i["status"] == "review"]
+    done = {pid: c for pid, c in decisions.items() if c is None or pid in applied}
+    price_reviews.record_decisions(items, done)
+    price_reviews.supersede(pid for pid in applied if pid not in decisions)
+    references = {**load_references(plan, history_starts, config),
+                  **price_reviews.approved_since(config["risers"]["window_days"])}
+    price_reviews.supersede_settled(plan, references, config)
+    waiting = [i for i in items if i["product_id"] not in done]
+    return price_reviews.save_pending(waiting, config["nightly"]["repeat_pct"])["saved"]
+
+
+# --------------------------------------------------------------------------- saved reviews
+
+
+def decide_reviews(decisions: Dict[int, Optional[int]], config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Applies decisions on saved reviews: records rejections, pushes and verifies approved prices.
+
+    Only the approved products are pushed. Each is rechecked first and held (it stays pending)
+    if it sold out, was pinned, its live price is no longer the one reviewed, or, when the
+    proposed price was accepted as is, the market has since moved past [nightly] repeat_pct.
+
+    Args:
+        decisions: review_id -> approved cents, or None to reject. Reviews left out stay pending.
+        config: Settings (default: repricer.toml).
+
+    Returns:
+        Dict[str, Any]: 'rejected' (count), 'applied' (product_id -> cents, verified live),
+            'held' (list of "card: why") and 'errors'.
+    """
+    config = config or load_config()
+    pending = {r["review_id"]: r for r in price_reviews.list_pending()}
+    rejected = {pending[n]["product_id"]: None for n, c in decisions.items() if c is None and n in pending}
+    price_reviews.close(rejected)
+    result: Dict[str, Any] = {"rejected": len(rejected), "applied": {}, "held": [], "errors": []}
+    accepted = [(pending[n], c) for n, c in decisions.items() if c is not None and n in pending]
+    if not accepted:
+        return result
+
+    live = {i["product_id"]: i.get("price_cents") for i in manapool_client.fetch_seller_inventory()}
+    products = {p["product_id"]: p for p in load_products()}
+    pins = load_pins()
+    _, feed = load_feed(config)
+    floor = _cents(config["pricing"]["floor"])
+    changes: Dict[str, int] = {}
+    for r, cents in accepted:
+        pid = r["product_id"]
+        p = products.get(pid)
+        why = None
+        if p is None or p["quantity"] <= 0:
+            why = "no longer in stock"
+        elif pid in pins:
+            why = "pinned"
+        elif live.get(pid) != r["listed_cents"] or p["listed_cents"] != r["listed_cents"]:
+            why = f"was {_fmt(r['listed_cents'])} when reviewed; now {_fmt(live.get(pid))} live, " \
+                  f"{_fmt(p['listed_cents'])} in the database"
+        elif cents == r["target_cents"]:
+            low, market = feed_prices(feed.get(p["scryfall_id"]), p["is_foil"])
+            now, _ = target_price(p["listed_cents"], low, market, config)
+            if now is None:
+                why = "no market data right now"
+            elif price_reviews.moved(cents, now, config["nightly"]["repeat_pct"]):
+                why = f"the market moved: proposed price is now {_fmt(now)}, not {_fmt(cents)}"
+                price_reviews.save_pending([{**r, "target_cents": now, "low": low, "market": market,
+                                             "review_reason": r["reason"]}], config["nightly"]["repeat_pct"])
+        if why:
+            result["held"].append(f"{r['name']} ({r['set_code']} {r['collector_number']}): {why}")
+        else:
+            changes[pid] = max(cents, floor)
+    if not changes:
+        return result
+
+    _, result["errors"] = manapool_client.push_prices(changes)
+    live = {i["product_id"]: i.get("price_cents") for i in manapool_client.fetch_seller_inventory()}
+    verified = {pid: c for pid, c in changes.items() if live.get(pid) == c}
+    set_listed_prices(verified)
+    price_reviews.close(verified)
+    result["applied"] = verified
+    result["held"] += [f"{r['name']} ({r['set_code']} {r['collector_number']}): not verified on ManaPool"
+                       for r, _ in accepted if r["product_id"] in changes and r["product_id"] not in verified]
+    return result
+
+
+def ask_decisions(items: List[Dict[str, Any]], ask: Callable[[str, str], str],
+                  key: str = "product_id") -> Dict[Any, Optional[int]]:
+    """Asks for a decision on each review (CLI and TUI).
+
+    Args:
+        items: Reviews to decide.
+        ask: Called with (prompt, default); returns the answer.
+        key: Item field that keys the result.
+
+    Returns:
+        Dict[Any, Optional[int]]: key -> approved cents, or None (rejected). Anything else
+            answered means later: the item is left out.
+    """
+    choice = ask("[a]ccept all, [r]eject all, [o]ne by one, or [l]ater", "l").strip().lower()
+    if choice == "a":
+        return {i[key]: i["target_cents"] for i in items}
+    if choice == "r":
+        return {i[key]: None for i in items}
+    decisions: Dict[Any, Optional[int]] = {}
+    if choice != "o":
+        return decisions
+    floor = _cents(load_config()["pricing"]["floor"])
+    for i in items:
+        ans = ask(f"{i['name'][:30]} ({i['set_code']} {i['collector_number']}) {_fmt(i['listed_cents'])} -> "
+                  f"{_fmt(i['target_cents'])}: [a]ccept, [r]eject, [l]ater, or a price", "l").strip().lower().lstrip("$")
+        if ans == "a":
+            decisions[i[key]] = i["target_cents"]
+        elif ans == "r":
+            decisions[i[key]] = None
+        elif ans.replace(".", "", 1).isdigit():
+            decisions[i[key]] = max(_cents(ans), floor)
+    return decisions
+
+
+def decision_lines(res: Dict[str, Any]) -> List[str]:
+    """Readable result of decide_reviews."""
+    lines = [f"{len(res['applied'])} prices pushed and verified, {res['rejected']} rejected, {len(res['held'])} held."]
+    return lines + [f"Held: {h}" for h in res["held"]] + [f"ManaPool error: {e}" for e in res["errors"]]
 
 
 # --------------------------------------------------------------------------- pins
@@ -550,29 +714,22 @@ def remove_pin(product_id: str) -> bool:
 # --------------------------------------------------------------------------- CLI
 
 
+def _review_table(items: List[Dict[str, Any]]) -> str:
+    return tabulate([[n, i["name"][:32], i["set_code"], i["collector_number"], "FOIL" if i["is_foil"] else "NF",
+                      i["quantity"], _fmt(i["listed_cents"]), _fmt(i["target_cents"]), _fmt(i["low"]),
+                      _fmt(i["market"]), ", ".join(i["signals"]), i.get("reason", "")]
+                     for n, i in enumerate(items, 1)],
+                    headers=["#", "Card", "Set", "Num", "Fin", "Qty", "Now", "New", "Low", "Market", "Riser", "Why"],
+                    tablefmt="simple")
+
+
+def _cli_ask(prompt: str, default: str) -> str:
+    return input(f"{prompt} [{default}]: ").strip() or default
+
+
 def _cli_review(items: List[Dict[str, Any]]) -> Dict[str, Optional[int]]:
-    print(f"\n{len(items)} changes exceed the review limit:")
-    print(tabulate([[n, i["name"][:32], i["set_code"], i["collector_number"], "FOIL" if i["is_foil"] else "NF",
-                     _fmt(i["listed_cents"]), _fmt(i["target_cents"]), _fmt(i["low"]), _fmt(i["market"]),
-                     ", ".join(i["signals"])] for n, i in enumerate(items, 1)],
-                   headers=["#", "Card", "Set", "Num", "Fin", "Now", "New", "Low", "Market", "Riser"],
-                   tablefmt="simple"))
-    choice = input("[a]ccept all, [r]eject all, or [o]ne by one? ").strip().lower()
-    if choice == "a":
-        return {i["product_id"]: i["target_cents"] for i in items}
-    if choice != "o":
-        return {i["product_id"]: None for i in items}
-    decisions: Dict[str, Optional[int]] = {}
-    for i in items:
-        ans = input(f"{i['name']} ({i['set_code']} {i['collector_number']}) {_fmt(i['listed_cents'])} -> "
-                    f"{_fmt(i['target_cents'])}: [a]ccept, [s]kip, or type a price: ").strip().lower()
-        if ans == "a":
-            decisions[i["product_id"]] = i["target_cents"]
-        elif ans.replace(".", "", 1).isdigit():
-            decisions[i["product_id"]] = max(_cents(ans), _cents(load_config()["pricing"]["floor"]))
-        else:
-            decisions[i["product_id"]] = None
-    return decisions
+    print(f"\n{len(items)} changes exceed the review limit:\n{_review_table(items)}")
+    return ask_decisions(items, _cli_ask)
 
 
 def main() -> None:
@@ -585,6 +742,8 @@ def main() -> None:
     p_run = sub.add_parser("run", help="Reprice (drift check, plan, review, push, verify)")
     p_run.add_argument("--preview", action="store_true", help="Plan and report only; push nothing")
     p_run.add_argument("--output-dir", default=mode.EXPORTS_DIR)
+    p_reviews = sub.add_parser("reviews", help="List the saved price reviews")
+    p_reviews.add_argument("--decide", action="store_true", help="Accept or reject them; accepted prices are pushed")
     sub.add_parser("pins", help="List pinned products")
     p_pin = sub.add_parser("pin", help="Pin a product so the repricer leaves it alone (or holds a fixed price)")
     p_pin.add_argument("--product", help="ManaPool product id")
@@ -622,10 +781,27 @@ def main() -> None:
         if args.preview:
             print("\n".join(res["header"]))
         print(f"Report: {res['txt_path']}\nCSV:    {res['csv_path']}")
+        if res["queued"]:
+            print(f"{res['queued']} changes saved for review: python -m station.repricer reviews --decide")
+        elif res["queued"] is None and res["summary"]["review"]:
+            print(f"Undecided reviews were not saved. {price_reviews.NOT_READY}")
         if res["pushed"] or res["errors"]:
             for e in res["errors"]:
                 print(f"[ManaPool error] {e}", file=sys.stderr)
             print(f"Pushed {res['pushed']} prices; verified {len(res['applied'])}; {len(res['mismatches'])} mismatches.")
+    elif args.command == "reviews":
+        if not price_reviews.is_ready():
+            print(price_reviews.NOT_READY)
+            return
+        items = price_reviews.list_pending()
+        print(_review_table(items) if items else "No price reviews waiting.")
+        if args.decide and items:
+            decisions = ask_decisions(items, _cli_ask, key="review_id")
+            accepted = sum(1 for c in decisions.values() if c is not None)
+            if accepted and input(f"Push {accepted} accepted prices to ManaPool now? (y/n): ").strip().lower() != "y":
+                print("Nothing changed; every review is still waiting.")
+            elif decisions:
+                print("\n".join(decision_lines(decide_reviews(decisions))))
     elif args.command == "pins":
         pins = list_pins()
         print(tabulate([[p["name"] or "?", p["set_code"] or "", p["collector_number"] or "",
