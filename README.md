@@ -115,7 +115,7 @@ Run every command from the repository root.
    - Refuses to push while live ManaPool prices differ from the database (`sync --apply` fixes that); pushes price only, then reads prices back to verify.
    - Reviews you leave for later, and those found by a preview, are saved in the `price_reviews` table. Decide them with `reviews --decide` or TUI [V]: accept, reject, or set a price. Accepted prices are rechecked (stock, pins, live price, market) and only those products are pushed. A rejected change is asked again only once the proposed price moves 10%.
    - `snapshot` records daily price history (run nightly from cron, see below); pins hold or fix individual prices. TUI: [R] reprice, [V] reviews, [P] pins.
-   - **Nightly run, shadow mode (`station/nightly_reprice.py`)**: plans a full unattended run, saves the reviews and writes `exports/nightly_*.txt/.csv`, but never pushes a price. It adds tighter review limits and stops the whole run if it looks wrong (`[nightly]` in the config). The TUI main menu shows the last result. `python -m tools.reprice_replay` replays the recorded price history against the limits.
+   - **Nightly run, shadow mode (`station/nightly_reprice.py`)**: plans a full unattended run, saves the reviews and writes `exports/nightly_*.txt/.csv`, but never pushes a price. It adds tighter review limits and stops the whole run if it looks wrong (`[nightly]` in the config). The TUI main menu shows the last result. With Pushover keys in `.env` it also sends a phone summary (`station/notify.py`): silent for a normal night, with sound if the run stopped or failed. `python -m station.notify` sends a test message. `python -m tools.reprice_replay` replays the recorded price history against the limits.
 
 9. **Scryfall Mirror (`station/scryfall_mirror.py`)**:
    - `python -m station.scryfall_mirror refresh` loads Scryfall's Default Cards bulk file (about a minute); `status` shows its size and age. Refresh before intaking a newly released set.
@@ -176,6 +176,10 @@ MTG_MODE=live
 SHEET_PRINTER=Brother_HL_L2340D_series
 # Optional: store name on packing slips (logo: config/store_logo.png, git-ignored)
 STORE_NAME=Your Store Name
+
+# Pushover phone notifications (optional; both are needed)
+PUSHOVER_APP_TOKEN=
+PUSHOVER_USER_KEY=
 ```
 
 ### 4. Launch the Curses TUI

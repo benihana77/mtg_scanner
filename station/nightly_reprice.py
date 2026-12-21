@@ -3,7 +3,8 @@
 Each run plans prices with the repricer's own formula, holds unusual changes for review
 (price_reviews.change_reason), and stops completely if the run as a whole looks wrong
 (`stop_reasons`, limits in [nightly.stop] of config/repricer.toml). It then writes a report,
-saves the reviews to the queue, and records the result for the TUI's main menu.
+saves the reviews to the queue, records the result for the TUI's main menu, and sends a phone
+summary if Pushover is set up (station/notify.py).
 
 Shadow prices: nothing is pushed, so comparing with the listed prices would make every night
 repeat the night before. The run instead remembers what it would have listed
@@ -24,6 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from station import manapool_client
 from station import mode
+from station import notify
 from station import price_reviews
 from station import repricer
 
@@ -209,6 +211,42 @@ def status_line(status: Optional[Dict[str, Any]], pending: int,
     return f"Nightly repricer {when} (shadow): {status['changes']} would change; {waiting}", "warn" if pending else "ok"
 
 
+def summary_message(status: Dict[str, Any], pending: List[Dict[str, Any]], top: int = 3) -> Tuple[str, str, int]:
+    """Phone summary of a run: (title, message, priority).
+
+    Args:
+        status: The run's saved result.
+        pending: Every review waiting for a decision, most important first.
+        top: Reviews to list by name.
+    """
+    if status["error"]:
+        return "Nightly repricer FAILED", status["error"], notify.NORMAL
+    lines = []
+    if status["stopped"]:
+        title, priority = "Nightly repricer STOPPED", notify.NORMAL
+        lines += [r[:1].upper() + r[1:] for r in status["stopped"]]
+    else:
+        title, priority = "Nightly repricer (shadow)", notify.QUIET
+        lines.append(f"{status['changes']:,} prices would change, listed value "
+                     f"{status['figures']['value_change_pct']:+.2f}%. Nothing was pushed.")
+    lines.append(f"{len(pending)} reviews waiting (TUI [V])" + (":" if pending else "."))
+    lines += [f"- {r['name']} ({r['set_code']}{' foil' if r['is_foil'] else ''}) {repricer._fmt(r['listed_cents'])} -> "
+              f"{repricer._fmt(r['target_cents'])}{', ' + r['reason'] if r['reason'] else ''}" for r in pending[:top]]
+    if len(pending) > top:
+        lines.append(f"...and {len(pending) - top} more")
+    return title, "\n".join(lines), priority
+
+
+def _notify(status: Dict[str, Any]) -> None:
+    """Sends the phone summary; a problem here never fails the run."""
+    if not notify.is_configured():
+        return
+    try:
+        notify.send(*summary_message(status, [] if status["error"] else price_reviews.list_pending()))
+    except Exception as e:
+        print(f"Notification not sent: {type(e).__name__}: {e}", file=sys.stderr)
+
+
 def main() -> None:
     """CLI entry point; saves the result, or the error, for the TUI."""
     if len(sys.argv) > 1:
@@ -220,12 +258,15 @@ def main() -> None:
     try:
         res = run()
     except Exception as e:
-        _write_json(STATUS_PATH, {"ran_at": datetime.datetime.now().isoformat(timespec="seconds"),
-                                  "error": str(e) or type(e).__name__, "stopped": []})
+        failed = {"ran_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                  "error": str(e) or type(e).__name__, "stopped": []}
+        _write_json(STATUS_PATH, failed)
         print(f"{datetime.datetime.now():%Y-%m-%d %H:%M} Error: {e}", file=sys.stderr)
+        _notify(failed)
         sys.exit(1)
     _write_json(STATUS_PATH, res)
     print("\n".join(res["header"]) + f"\nReport:     {res['report']}\n")
+    _notify(res)
 
 
 if __name__ == "__main__":
