@@ -170,6 +170,11 @@ def find_card(frame: np.ndarray, settings: DetectSettings) -> Optional[np.ndarra
     area = cv2.contourArea(outline) / float(mask.shape[0] * mask.shape[1])
     if not settings.min_area_fraction <= area <= settings.max_area_fraction:
         return None
+    # A blob touching the frame edge is a card partly out of view (or dark mat at the edge):
+    # no card, rather than a wrong outline.
+    x, y, bw, bh = cv2.boundingRect(outline)
+    if x <= 1 or y <= 1 or x + bw >= mask.shape[1] - 1 or y + bh >= mask.shape[0] - 1:
+        return None
     hull = cv2.convexHull(outline)
     quad = _quad(hull)
     if quad is None:

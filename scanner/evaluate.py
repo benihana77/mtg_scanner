@@ -190,7 +190,8 @@ def score(rows: Iterable[FrameResult]) -> Dict[str, Any]:
     }
 
 
-def suggest_cutoffs(in_set: List[FrameResult], off_set: List[FrameResult]) -> Dict[str, Any]:
+def suggest_cutoffs(in_set: List[FrameResult], off_set: List[FrameResult],
+                    names: Dict[str, str]) -> Dict[str, Any]:
     """Suggested no-match distance and ambiguity gap for config/scanner.toml."""
     right = [r.best_distance for r in in_set if r.rank == 1]
     offs = [r.best_distance for r in off_set if r.best_distance is not None]
@@ -203,13 +204,19 @@ def suggest_cutoffs(in_set: List[FrameResult], off_set: List[FrameResult]) -> Di
         out["no_match_distance"] = cutoff
         out["in_set_rejected"] = sum(d > cutoff for d in right) / len(right)
         out["off_set_accepted"] = sum(d <= cutoff for d in offs) / len(offs)
-    wrong = [r.name_gap for r in in_set if r.rank not in (None, 1) and r.name_gap is not None]
+    # Only a top match with another name than the true card counts as wrong here: printings of
+    # the same name are told apart with `*`, so the gap is measured to the nearest other name.
+    wrong = [r.name_gap for r in in_set if r.rank not in (None, 1) and r.name_gap is not None
+             and names.get(r.best_id) != names.get(r.scryfall_id)]
     ok = [r.name_gap for r in in_set if r.rank == 1 and r.name_gap is not None]
     if wrong:
         gap = int(np.percentile(wrong, 95)) + 1
         out["ambiguous_gap"] = gap
         out["wrong_flagged"] = sum(g < gap for g in wrong) / len(wrong)
         out["right_flagged"] = sum(g < gap for g in ok) / len(ok) if ok else 0.0
+    out["wrong_count"] = len(wrong)
+    if ok:
+        out["right_gap_p1"] = int(np.percentile(ok, 1))
     return out
 
 
@@ -270,7 +277,7 @@ def report(set_code: str, printings: Dict[str, Printing], twin_groups: Dict[str,
 
     for m in methods:
         off = [r for r in results if not r.in_set and r.method == m and r.detected]
-        sug = suggest_cutoffs(base(m), off)
+        sug = suggest_cutoffs(base(m), off, {sid: p.name for sid, p in printings.items()})
         lines.append(f"Cutoffs ({m})")
         if "no_match_distance" in sug:
             lines.append(f"  right top-1 distance: 99th percentile {sug['p99_in']}, max {sug['max_in']}; "
@@ -279,8 +286,13 @@ def report(set_code: str, printings: Dict[str, Printing], twin_groups: Dict[str,
                          f"(rejects {sug['in_set_rejected']:.1%} of right matches, "
                          f"accepts {sug['off_set_accepted']:.1%} of other-set cards)")
         if "ambiguous_gap" in sug:
-            lines.append(f"  suggested ambiguous_gap = {sug['ambiguous_gap']} (flags {sug['wrong_flagged']:.0%} "
-                         f"of wrong-name top matches and {sug['right_flagged']:.1%} of right ones)")
+            lines.append(f"  suggested ambiguous_gap = {sug['ambiguous_gap']} (from {sug['wrong_count']} wrong-name "
+                         f"top matches: flags {sug['wrong_flagged']:.0%} of them and {sug['right_flagged']:.1%} "
+                         f"of right ones)")
+        else:
+            lines.append("  ambiguous_gap: no wrong-name top matches to measure it from")
+        if "right_gap_p1" in sug:
+            lines.append(f"  gap from a right match to the nearest other name: 1st percentile {sug['right_gap_p1']}")
         lines.append("")
 
     conf = Counter((r.scryfall_id, r.best_id) for r in base(DEFAULT_METHOD)

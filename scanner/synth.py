@@ -67,7 +67,8 @@ def make_mat(rng: np.random.Generator, colour: Sequence[int],
     base[:] = colour
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
     cx, cy = rng.uniform(0.3, 0.7) * w, rng.uniform(0.3, 0.7) * h
-    falloff = 1.0 - rng.uniform(0.05, 0.18) * (((xx - cx) / w) ** 2 + ((yy - cy) / h) ** 2) * 4
+    # Light falls off away from a centre near the middle: up to about 25% darker at the far corner.
+    falloff = 1.0 - rng.uniform(0.05, 0.25) * (((xx - cx) / w) ** 2 + ((yy - cy) / h) ** 2)
     texture = cv2.GaussianBlur(rng.normal(0, 6, (h, w)).astype(np.float32), (0, 0), 1.2)
     return base * falloff[..., None] + texture[..., None]
 
