@@ -10,3 +10,5 @@ intake/
 dev/
 # Store branding stays off the public repository (packing slips)
 config/store_logo.*
+# Scryfall image cache for scanner development (scanner/images.py)
+cache/

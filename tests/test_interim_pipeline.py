@@ -98,7 +98,7 @@ class TestMTGInterimPipeline(unittest.TestCase):
         for p in cls.mode_patches:
             p.start()
         with db.get_db_cursor() as cur:
-            cur.execute("DROP TABLE IF EXISTS price_history, inventory, cards, scryfall_cards, picked_orders CASCADE;")
+            cur.execute("DROP TABLE IF EXISTS card_hashes, price_history, inventory, cards, scryfall_cards, picked_orders CASCADE;")
         db.init_db()
 
     @classmethod
@@ -113,7 +113,7 @@ class TestMTGInterimPipeline(unittest.TestCase):
     def setUp(self):
         """Empties the test database's inventory and catalog before each test."""
         with db.get_db_cursor() as cur:
-            cur.execute("TRUNCATE inventory, price_history, price_pins, scryfall_cards, picked_orders RESTART IDENTITY;")
+            cur.execute("TRUNCATE card_hashes, inventory, price_history, price_pins, scryfall_cards, picked_orders RESTART IDENTITY;")
         # Use a test Set/Box map (no TOKENS row) instead of the real one.
         self.write_set_box_map({})
 
