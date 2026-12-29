@@ -172,8 +172,10 @@ def supersede_settled(plan: List[Dict[str, Any]], references: Dict[str, int], co
         i = by_id.get(pid)
         if i is None or i["status"] == "pinned":
             settled.append(pid)
+        # The plan's own listed price: in shadow mode that is the shadow price, which the run
+        # builds on, so a review the shadow has since taken automatically is closed too.
         elif i["target_cents"] is not None and i["status"] != "review" and change_reason(
-                i.get("real_listed_cents", i["listed_cents"]), i["target_cents"], references.get(pid), config) is None:
+                i["listed_cents"], i["target_cents"], references.get(pid), config) is None:
             settled.append(pid)
     return supersede(settled)
 

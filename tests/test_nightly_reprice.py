@@ -57,6 +57,26 @@ class TestChangeReason(unittest.TestCase):
         self.assertIsNone(self.reason(20, 15, reference=30))          # cents
 
 
+class TestSupersedeSettled(unittest.TestCase):
+    def settled(self, plan, pending_ids):
+        closed = []
+        with mock.patch.multiple(price_reviews, list_pending=lambda: [{"product_id": p} for p in pending_ids],
+                                 supersede=lambda ids: closed.extend(ids) or len(closed)):
+            price_reviews.supersede_settled(plan, {}, CONFIG)
+        return closed
+
+    def test_review_the_shadow_has_since_taken_is_closed(self):
+        # Dec 29: real price $3.81, shadow already at $4.59, the last step to $5.10 is automatic.
+        plan = [{"product_id": "pb", "status": "auto", "listed_cents": 459, "real_listed_cents": 381,
+                 "target_cents": 510}]
+        self.assertEqual(self.settled(plan, ["pb"]), ["pb"])
+
+    def test_review_still_needed_stays_pending(self):
+        plan = [{"product_id": "rh", "status": "review", "listed_cents": 68, "real_listed_cents": 68,
+                 "target_cents": 15}]
+        self.assertEqual(self.settled(plan, ["rh"]), [])
+
+
 class TestStop(unittest.TestCase):
     def plan(self, products, feed):
         plan = repricer.plan_reprice(products, feed, {}, {}, CONFIG)
