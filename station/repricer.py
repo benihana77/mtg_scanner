@@ -23,8 +23,10 @@ The repricer refuses to push while live ManaPool prices differ from the database
 """
 
 import argparse
+import contextlib
 import csv
 import datetime
+import fcntl
 import os
 import sys
 import tomllib
@@ -450,7 +452,57 @@ def summarize(plan: List[Dict[str, Any]]) -> Dict[str, Any]:
     return {**count, "risers": sum(1 for i in plan if i["signals"]), "value_before": before, "value_after_auto": after_auto}
 
 
+LOCK_PATH = os.path.join(mode.EXPORTS_DIR, "reprice.lock")
+
+
+@contextlib.contextmanager
+def price_lock(path: Optional[str] = None):
+    """Held by every run that can push prices (manual, review decisions, nightly, undo).
+
+    Raises:
+        RuntimeError: At once, without waiting, if another run holds it.
+    """
+    path = path or LOCK_PATH
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Another reprice is pushing prices right now (the nightly run, a TUI reprice "
+                               "or review decisions). Try again when it has finished.") from None
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def push_and_verify(changes: Dict[str, int]) -> Tuple[int, List[str], Dict[str, int], List[str]]:
+    """Pushes prices, reads them back, and updates the database for the verified ones only.
+
+    Returns:
+        Tuple: (items pushed, error messages, verified product_id -> cents, mismatched product_ids).
+    """
+    pushed, errors = manapool_client.push_prices(changes)
+    live = {i["product_id"]: i.get("price_cents") for i in manapool_client.fetch_seller_inventory()}
+    verified = {pid: c for pid, c in changes.items() if live.get(pid) == c}
+    set_listed_prices(verified)
+    return pushed, errors, verified, [pid for pid in changes if pid not in verified]
+
+
 def run_reprice(
+    review: Optional[Callable[[List[Dict[str, Any]]], Dict[str, Optional[int]]]] = None,
+    confirm: Optional[Callable[[List[str]], bool]] = None,
+    preview: bool = False,
+    config: Optional[Dict[str, Any]] = None,
+    output_dir: str = mode.EXPORTS_DIR,
+) -> Dict[str, Any]:
+    """Runs a reprice (see `_run_reprice`); a run that may push holds `price_lock` throughout,
+    including while you review and confirm, so the nightly run cannot push in the meantime."""
+    with contextlib.nullcontext() if preview else price_lock():
+        return _run_reprice(review, confirm, preview, config, output_dir)
+
+
+def _run_reprice(
     review: Optional[Callable[[List[Dict[str, Any]]], Dict[str, Optional[int]]]] = None,
     confirm: Optional[Callable[[List[str]], bool]] = None,
     preview: bool = False,
@@ -515,13 +567,8 @@ def run_reprice(
         result["queued"] = _queue_reviews(plan, history, decisions, {}, config)
         return result
 
-    pushed, errors = manapool_client.push_prices(changes)
-    result.update({"pushed": pushed, "errors": errors})
-    live = {i["product_id"]: i.get("price_cents") for i in manapool_client.fetch_seller_inventory()}
-    verified = {pid: c for pid, c in changes.items() if live.get(pid) == c}
-    result["mismatches"] = [pid for pid in changes if pid not in verified]
-    set_listed_prices(verified)
-    result["applied"] = verified
+    pushed, errors, verified, mismatches = push_and_verify(changes)
+    result.update({"pushed": pushed, "errors": errors, "mismatches": mismatches, "applied": verified})
     result["queued"] = _queue_reviews(plan, history, decisions, verified, config)
     return result
 
@@ -554,6 +601,12 @@ def _queue_reviews(plan: List[Dict[str, Any]], history_starts: Dict[str, Dict[st
 
 
 def decide_reviews(decisions: Dict[int, Optional[int]], config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Applies saved-review decisions (see `_decide_reviews`) while holding `price_lock`."""
+    with price_lock():
+        return _decide_reviews(decisions, config)
+
+
+def _decide_reviews(decisions: Dict[int, Optional[int]], config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Applies decisions on saved reviews: records rejections, pushes and verifies approved prices.
 
     Only the approved products are pushed. Each is rechecked first and held (it stays pending)
@@ -610,10 +663,7 @@ def decide_reviews(decisions: Dict[int, Optional[int]], config: Optional[Dict[st
     if not changes:
         return result
 
-    _, result["errors"] = manapool_client.push_prices(changes)
-    live = {i["product_id"]: i.get("price_cents") for i in manapool_client.fetch_seller_inventory()}
-    verified = {pid: c for pid, c in changes.items() if live.get(pid) == c}
-    set_listed_prices(verified)
+    _, result["errors"], verified, _ = push_and_verify(changes)
     price_reviews.close(verified)
     result["applied"] = verified
     result["held"] += [f"{r['name']} ({r['set_code']} {r['collector_number']}): not verified on ManaPool"

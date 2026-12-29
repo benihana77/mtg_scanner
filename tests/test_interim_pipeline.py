@@ -117,9 +117,13 @@ class TestMTGInterimPipeline(unittest.TestCase):
             cur.execute("TRUNCATE inventory, price_history, price_pins, scryfall_cards, picked_orders, price_reviews RESTART IDENTITY;")
         # Use a test Set/Box map (no TOKENS row) instead of the real one.
         self.write_set_box_map({})
+        # Pushing runs take the price lock: keep it out of the real exports folder.
+        self._real_lock = repricer.LOCK_PATH
+        repricer.LOCK_PATH = os.path.join(self.test_dir, "reprice.lock")
 
     def tearDown(self):
         csv_pipeline.SET_BOX_MAP_CSV = self._real_map
+        repricer.LOCK_PATH = self._real_lock
 
     def write_set_box_map(self, mapping: dict) -> None:
         """Points csv_pipeline at a test Set/Box map containing only `mapping`."""

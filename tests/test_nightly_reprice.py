@@ -1,5 +1,6 @@
 """Pure unit tests for the nightly repricer's rules, whole-run stop and shadow prices (no database, no network)."""
 
+import csv
 import datetime
 import json
 import os
@@ -9,8 +10,27 @@ from unittest import mock
 
 from station import manapool_client
 from station import nightly_reprice
+from station import notify
 from station import price_reviews
 from station import repricer
+
+_GUARDS = []
+
+
+def setUpModule():
+    """No test here may reach the database, ManaPool or any other network service."""
+    import requests
+    from station import db
+    for target, name in [(db, "get_db_cursor"), (requests, "get"), (requests, "post"), (requests, "request")]:
+        g = mock.patch.object(target, name, side_effect=AssertionError(f"unit test reached {target.__name__}.{name}"))
+        g.start()
+        _GUARDS.append(g)
+
+
+def tearDownModule():
+    for g in _GUARDS:
+        g.stop()
+
 
 CONFIG = {
     "pricing": {"adjustment_pct": -1.0, "floor": 0.15},
@@ -147,9 +167,145 @@ class TestShadow(unittest.TestCase):
             with open(res["report"], encoding="utf-8") as f:
                 self.assertIn("STOPPED", f.read())
 
-    def test_only_shadow_mode_is_accepted(self):
-        with self.assertRaises(ValueError):
-            nightly_reprice.run({**CONFIG, "nightly": {**CONFIG["nightly"], "mode": "live"}})
+    def test_unknown_mode_is_refused_before_anything_runs(self):
+        with mock.patch.object(price_reviews, "is_ready", side_effect=AssertionError("touched the database")):
+            for bad in ("auto", "LIVE", ""):
+                with self.assertRaises(ValueError):
+                    nightly_reprice.run({**CONFIG, "nightly": {**CONFIG["nightly"], "mode": bad}})
+
+
+LIVE = {**CONFIG, "nightly": {**CONFIG["nightly"], "mode": "live"}}
+
+
+class TestLive(unittest.TestCase):
+    def run_live(self, d, market, products, live_after=None, drift=None):
+        """One live run with every database and ManaPool call faked.
+
+        live_after: product_id -> cents ManaPool returns on read-back (default: what was pushed).
+        Returns (result, pushed changes, database updates, saved reviews).
+        """
+        pushed, updated, saved = {}, {}, []
+        now = datetime.datetime.now(datetime.timezone.utc)
+
+        def push(changes):
+            pushed.update(changes)
+            return len(changes), []
+
+        def read_back():
+            prices = {p["product_id"]: p["listed_cents"] for p in products}
+            prices.update(pushed if live_after is None else live_after)
+            return [{"product_id": k, "price_cents": v} for k, v in prices.items()]
+
+        def save(items, pct):
+            saved.extend(items)
+            return {"saved": len(items), "already_rejected": 0}
+
+        with mock.patch.multiple(repricer, check_drift=lambda: drift or {"price_drift": [], "not_listed": [], "qty_drift": []},
+                                 load_feed=lambda c: (now, {k: feed_row(v) for k, v in market.items()}),
+                                 load_products=lambda: products, load_history_starts=lambda w: {}, load_pins=lambda: {},
+                                 set_listed_prices=updated.update, LOCK_PATH=os.path.join(d, "reprice.lock")), \
+             mock.patch.multiple(price_reviews, is_ready=lambda: True, approved_since=lambda w: {},
+                                 supersede_settled=lambda *a: 0, save_pending=save), \
+             mock.patch.multiple(manapool_client, push_prices=push, fetch_seller_inventory=read_back):
+            res = nightly_reprice.run(LIVE, d, os.path.join(d, "shadow.json"))
+        return res, pushed, updated, saved
+
+    def test_pushes_changes_writes_undo_and_updates_database(self):
+        products = [product(f"p{i}", 99) for i in range(300)] + [product("spike", 99)]
+        market = {p["product_id"]: 100 for p in products}
+        market.update({"p0": 110, "spike": 300})
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "shadow.json"), "w") as f:
+                json.dump({"p1": [99, 500]}, f)
+            res, pushed, updated, saved = self.run_live(d, market, products)
+            self.assertEqual(pushed, {"p0": 109})                 # the spike waits for review
+            self.assertEqual(updated, {"p0": 109})
+            self.assertEqual([i["product_id"] for i in saved], ["spike"])
+            self.assertEqual((res["mode"], res["pushed"], res["verified"], res["mismatches"]), ("live", 1, 1, 0))
+            self.assertFalse(os.path.exists(os.path.join(d, "shadow.json")))   # shadow prices are not used live
+            with open(res["undo"], newline="") as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual([(r["product_id"], r["old_cents"], r["new_cents"]) for r in rows], [("p0", "99", "109")])
+            title, message, priority = nightly_reprice.summary_message(res, [])
+            self.assertEqual((title, priority), ("Nightly repricer", notify.QUIET))
+            self.assertIn("1 prices changed, all read back", message)
+
+    def test_mismatch_updates_only_read_back_prices_and_alerts(self):
+        products = [product(f"p{i}", 99) for i in range(100)]
+        market = {p["product_id"]: 100 for p in products}
+        market.update({"p0": 110, "p1": 110})
+        with tempfile.TemporaryDirectory() as d:
+            res, pushed, updated, _ = self.run_live(d, market, products, live_after={"p0": 109, "p1": 99})
+            self.assertEqual(set(pushed), {"p0", "p1"})
+            self.assertEqual(updated, {"p0": 109})
+            self.assertEqual(res["mismatches"], 1)
+            title, message, priority = nightly_reprice.summary_message(res, [])
+            self.assertEqual((title, priority), ("Nightly repricer: PUSH PROBLEMS", notify.NORMAL))
+            self.assertIn("undo", message)
+            self.assertEqual(nightly_reprice.status_line(res, 0)[1], "alert")
+
+    def test_stopped_or_drifted_run_pushes_nothing(self):
+        products = [product(f"p{i}", 99) for i in range(50)]
+        with tempfile.TemporaryDirectory() as d:
+            res, pushed, updated, saved = self.run_live(d, {p["product_id"]: 300 for p in products}, products)
+            self.assertTrue(res["stopped"])
+            self.assertEqual((pushed, updated, saved), ({}, {}, []))
+            self.assertNotIn("undo", res)
+            drift = {"price_drift": [{"product_id": "p0"}], "not_listed": [], "qty_drift": []}
+            res, pushed, _, _ = self.run_live(d, {p["product_id"]: 101 for p in products}, products, drift=drift)
+            self.assertIn("differ", res["stopped"][0])
+            self.assertEqual(pushed, {})
+
+    def test_lock_held_by_another_run_stops_before_reading_anything(self):
+        with tempfile.TemporaryDirectory() as d:
+            lock = os.path.join(d, "reprice.lock")
+            with mock.patch.object(repricer, "LOCK_PATH", lock), repricer.price_lock(), \
+                 mock.patch.object(price_reviews, "is_ready", lambda: True), \
+                 mock.patch.object(repricer, "check_drift", side_effect=AssertionError("ran while locked")):
+                with self.assertRaises(RuntimeError):
+                    nightly_reprice.run(LIVE, d, os.path.join(d, "shadow.json"))
+                with self.assertRaises(RuntimeError):
+                    repricer.run_reprice(config=CONFIG, output_dir=d)
+
+
+class TestUndo(unittest.TestCase):
+    def write(self, d):
+        path = os.path.join(d, "undo.csv")
+        with open(path, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(nightly_reprice.UNDO_FIELDS)
+            w.writerows([["a", "A", "SET", "1", "NF", 1, 99, 109], ["b", "B", "SET", "2", "NF", 1, 50, 60],
+                         ["c", "C", "SET", "3", "FOIL", 1, 200, 210]])
+        return path
+
+    def test_only_prices_still_at_the_nights_value_go_back(self):
+        with tempfile.TemporaryDirectory() as d:
+            restore, skipped = nightly_reprice.plan_undo(self.write(d), {"a": 109, "b": 75})
+            self.assertEqual(restore, {"a": 99})
+            self.assertEqual(len(skipped), 2)
+            self.assertIn("$0.75", skipped[0])
+            self.assertIn("no longer listed", skipped[1])
+
+    def test_undo_pushes_on_yes_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = self.write(d)
+            pushed, updated = {}, {}
+
+            def push(changes):
+                pushed.update(changes)
+                return len(changes), []
+
+            live = [{"product_id": "a", "price_cents": 109}, {"product_id": "b", "price_cents": 60},
+                    {"product_id": "c", "price_cents": 210}]
+            with mock.patch.object(repricer, "LOCK_PATH", os.path.join(d, "reprice.lock")), \
+                 mock.patch.object(repricer, "set_listed_prices", updated.update), \
+                 mock.patch.multiple(manapool_client, push_prices=push, fetch_seller_inventory=lambda: live):
+                self.assertEqual(nightly_reprice.undo(path, confirm=lambda q: "n")["pushed"], 0)
+                self.assertEqual(pushed, {})
+                res = nightly_reprice.undo(path, confirm=lambda q: "y")
+            self.assertEqual(pushed, {"a": 99, "b": 50, "c": 200})
+            self.assertEqual((res["pushed"], res["verified"]), (3, 0))   # read-back fake still shows the night's prices
+            self.assertEqual(updated, {})
 
 
 class TestStatusLine(unittest.TestCase):

@@ -29,9 +29,13 @@ market_rise_dollars = 0.25
 max_age_hours = 24
 
 [nightly]
-# The unattended run (python -m station.nightly_reprice). "shadow" is the only mode so far:
-# it reports what it would have changed and saves reviews, but never pushes a price.
-mode = "shadow"
+# The unattended run (python -m station.nightly_reprice).
+#   "live":   pushes the automatic changes (price only, read back) and saves reviews. Before each
+#             push it writes exports/nightly_<stamp>_undo.csv; to put a night back:
+#             python -m station.nightly_reprice undo exports/nightly_<stamp>_undo.csv
+#   "shadow": reports what it would have changed and saves reviews, but never pushes a price.
+#             Set this to pause the live run. Shadow week: 2026-12-22 to 12-29.
+mode = "live"
 
 # On top of [review], a change waits for your decision if ANY of these is exceeded:
 max_change_dollars = 3.00     # any change larger than this, whatever the percent
