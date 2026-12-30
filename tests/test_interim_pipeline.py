@@ -31,6 +31,7 @@ from station import mode
 from station import pull_list_optimizer
 from station import audit
 from station import repricer
+from station import price_reviews
 from unittest.mock import MagicMock, patch
 
 from tests.pdf_helpers import assert_sheet
@@ -98,7 +99,7 @@ class TestMTGInterimPipeline(unittest.TestCase):
         for p in cls.mode_patches:
             p.start()
         with db.get_db_cursor() as cur:
-            cur.execute("DROP TABLE IF EXISTS card_hashes, price_history, inventory, cards, scryfall_cards, picked_orders CASCADE;")
+            cur.execute("DROP TABLE IF EXISTS card_hashes, price_history, inventory, cards, scryfall_cards, picked_orders, price_reviews CASCADE;")
         db.init_db()
 
     @classmethod
@@ -113,12 +114,16 @@ class TestMTGInterimPipeline(unittest.TestCase):
     def setUp(self):
         """Empties the test database's inventory and catalog before each test."""
         with db.get_db_cursor() as cur:
-            cur.execute("TRUNCATE card_hashes, inventory, price_history, price_pins, scryfall_cards, picked_orders RESTART IDENTITY;")
+            cur.execute("TRUNCATE card_hashes, inventory, price_history, price_pins, scryfall_cards, picked_orders, price_reviews RESTART IDENTITY;")
         # Use a test Set/Box map (no TOKENS row) instead of the real one.
         self.write_set_box_map({})
+        # Pushing runs take the price lock: keep it out of the real exports folder.
+        self._real_lock = repricer.LOCK_PATH
+        repricer.LOCK_PATH = os.path.join(self.test_dir, "reprice.lock")
 
     def tearDown(self):
         csv_pipeline.SET_BOX_MAP_CSV = self._real_map
+        repricer.LOCK_PATH = self._real_lock
 
     def write_set_box_map(self, mapping: dict) -> None:
         """Points csv_pipeline at a test Set/Box map containing only `mapping`."""
@@ -1258,6 +1263,70 @@ class TestMTGInterimPipeline(unittest.TestCase):
         self.assertEqual(res["applied"], {"pid-bulk": 23, "pid-spike": 100})
         prices = {p["product_id"]: p["listed_cents"] for p in repricer.load_products()}
         self.assertEqual(prices, {"pid-bulk": 23, "pid-spike": 100})
+
+    def test_18b_saved_reviews_are_rechecked_pushed_and_remembered(self):
+        """Preview saves the review; approving pushes only that product; a rejection is not asked again."""
+        config, now, feed = self.repricer_fixture()
+        live = {"pid-bulk": 15, "pid-spike": 20}
+        pushes = []
+
+        def post(method, url, **kw):
+            pushes.append({e["product_id"]: e["price_cents"] for e in kw["json"]})
+            live.update(pushes[-1])
+            return MagicMock(status_code=200)
+
+        with patch.object(manapool_client, "fetch_price_feed", side_effect=lambda: (now, feed)), \
+             patch.object(manapool_client, "fetch_seller_inventory",
+                          side_effect=lambda: [{"product_id": p, "price_cents": c, "quantity": 1} for p, c in live.items()]), \
+             patch.object(manapool_client, "is_configured", return_value=True), \
+             patch("requests.request", side_effect=post):
+            def preview():
+                return repricer.run_reprice(preview=True, config=config, output_dir=self.test_dir)["queued"]
+            self.assertEqual((preview(), preview()), (1, 1))
+            pending = price_reviews.list_pending()
+            self.assertEqual([(r["product_id"], r["listed_cents"], r["target_cents"]) for r in pending],
+                             [("pid-spike", 20, 119)])  # refreshed, not duplicated
+
+            # Rejected: not asked again until the proposal moves over 10%.
+            self.assertEqual(repricer.decide_reviews({pending[0]["review_id"]: None}, config)["rejected"], 1)
+            self.assertEqual((preview(), price_reviews.count_pending()), (0, 0))
+            feed[1]["price_cents_nm"] = 150
+            self.assertEqual(preview(), 1)
+
+            # The market moved after the review was saved: held, with the new proposal.
+            feed[1]["price_cents_nm"] = 300
+            review = price_reviews.list_pending()[0]
+            res = repricer.decide_reviews({review["review_id"]: review["target_cents"]}, config)
+            self.assertIn("market moved", res["held"][0])
+            review = price_reviews.list_pending()[0]
+            self.assertEqual(review["target_cents"], 297)
+
+            # The live price changed by hand: held.
+            live["pid-spike"] = 25
+            self.assertIn("when reviewed", repricer.decide_reviews({review["review_id"]: 297}, config)["held"][0])
+            live["pid-spike"] = 20
+            self.assertEqual(pushes, [])
+
+            res = repricer.decide_reviews({review["review_id"]: 297}, config)
+        self.assertEqual((res["applied"], res["held"], pushes), ({"pid-spike": 297}, [], [{"pid-spike": 297}]))
+        self.assertEqual({p["product_id"]: p["listed_cents"] for p in repricer.load_products()},
+                         {"pid-bulk": 15, "pid-spike": 297})
+        self.assertEqual(price_reviews.count_pending(), 0)
+        self.assertEqual(price_reviews.approved_since(7), {"pid-spike": 297})
+
+    def test_18c_declined_push_keeps_accepted_reviews(self):
+        config, now, feed = self.repricer_fixture()
+        inventory = [{"product_id": "pid-bulk", "price_cents": 15, "quantity": 3},
+                     {"product_id": "pid-spike", "price_cents": 20, "quantity": 1}]
+        with patch.object(manapool_client, "fetch_price_feed", return_value=(now, feed)), \
+             patch.object(manapool_client, "fetch_seller_inventory", return_value=inventory):
+            res = repricer.run_reprice(review=lambda items: {i["product_id"]: 100 for i in items},
+                                       confirm=lambda lines: False, config=config, output_dir=self.test_dir)
+            self.assertEqual((res["queued"], price_reviews.count_pending()), (1, 1))
+            # Back near the listed price: settled, so no longer waiting.
+            feed[1].update(price_cents_nm=21, price_market=21)
+            repricer.run_reprice(preview=True, config=config, output_dir=self.test_dir)
+        self.assertEqual(price_reviews.count_pending(), 0)
 
     def test_19_pins_hold_or_fix_prices(self):
         config, now, feed = self.repricer_fixture()

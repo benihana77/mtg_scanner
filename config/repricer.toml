@@ -27,3 +27,32 @@ market_rise_dollars = 0.25
 [feed]
 # Refuse to price from (or snapshot) feed data older than this.
 max_age_hours = 24
+
+[nightly]
+# The unattended run (python -m station.nightly_reprice).
+#   "live":   pushes the automatic changes (price only, read back) and saves reviews. Before each
+#             push it writes exports/nightly_<stamp>_undo.csv; to put a night back:
+#             python -m station.nightly_reprice undo exports/nightly_<stamp>_undo.csv
+#   "shadow": reports what it would have changed and saves reviews, but never pushes a price.
+#             Set this to pause the live run. Shadow week: 2026-12-22 to 12-29.
+mode = "live"
+
+# On top of [review], a change waits for your decision if ANY of these is exceeded:
+max_change_dollars = 3.00     # any change larger than this, whatever the percent
+max_drop_pct = 20.0           # drops are held to a tighter limit; exceeds BOTH of these
+max_drop_dollars = 0.50
+max_week_pct = 30.0           # total movement over [risers] window_days, or since the price
+max_week_dollars = 0.75       # you last approved; exceeds BOTH of these
+
+# A change you rejected is asked again once the proposed price moves this percent. An approved
+# price is held back if the market moves this percent before it is pushed.
+repeat_pct = 10.0
+
+[nightly.stop]
+# The whole run is stopped (nothing changed or saved) if ANY of these is exceeded.
+# Set from 52 nights of history (python -m tools.reprice_replay, 2026-12-21), whose worst night had
+# 1.4% moved, 0.5% value change and 3 reviews.
+min_priced_pct = 98.0         # products that have market data and a live listing
+max_moved_pct = 4.0           # products whose price would move over 10% and over $0.05
+max_value_change_pct = 2.0    # change in total listed value, up or down
+max_reviews = 25
