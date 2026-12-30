@@ -15,7 +15,7 @@ own pixels.
 
 import zlib
 from dataclasses import dataclass
-from typing import Dict, Sequence, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -107,7 +107,8 @@ def _rounded_mask(w: int, h: int) -> np.ndarray:
 
 
 def make_frame(card: np.ndarray, level: str, seed: int, mat: str = "green",
-               size: Tuple[int, int] = FRAME_SIZE) -> Tuple[np.ndarray, np.ndarray]:
+               size: Tuple[int, int] = FRAME_SIZE, shift: Tuple[float, float] = (0.0, 0.0),
+               noise_seed: Optional[int] = None) -> Tuple[np.ndarray, np.ndarray]:
     """A synthetic camera frame of a card on the mat.
 
     Args:
@@ -116,6 +117,10 @@ def make_frame(card: np.ndarray, level: str, seed: int, mat: str = "green",
         seed (int): Frame seed (see frame_seed).
         mat (str): A key of MATS.
         size (Tuple[int, int]): Frame (width, height).
+        shift (Tuple[float, float]): Moves the card by this many pixels (a card sliding on or
+            off the mat: same pose, glare and lighting as the unshifted frame).
+        noise_seed (Optional[int]): Seed for the sensor noise only, so frames of one card can
+            differ the way successive camera frames do.
 
     Returns:
         Tuple[np.ndarray, np.ndarray]: The BGR uint8 frame, and the card's true corners
@@ -128,7 +133,7 @@ def make_frame(card: np.ndarray, level: str, seed: int, mat: str = "green",
 
     ch = rng.uniform(*lv.card_height) * h
     cw = ch * card.shape[1] / card.shape[0]
-    quad = _card_quad(rng, lv, (cw, ch), size)
+    quad = _card_quad(rng, lv, (cw, ch), size) + np.array(shift, np.float32)
     sh, sw = card.shape[:2]
     src = np.array([[0, 0], [sw - 1, 0], [sw - 1, sh - 1], [0, sh - 1]], np.float32)
     m = cv2.getPerspectiveTransform(src, quad)
@@ -152,7 +157,8 @@ def make_frame(card: np.ndarray, level: str, seed: int, mat: str = "green",
     sigma = rng.uniform(0, lv.blur)
     if sigma > 0.2:
         frame = cv2.GaussianBlur(frame, (0, 0), sigma)
-    frame += rng.normal(0, lv.noise, frame.shape).astype(np.float32)
+    noise_rng = rng if noise_seed is None else np.random.default_rng(noise_seed)
+    frame += noise_rng.normal(0, lv.noise, frame.shape).astype(np.float32)
     frame = np.clip(frame, 0, 255).astype(np.uint8)
     ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, lv.jpeg])
     if ok:

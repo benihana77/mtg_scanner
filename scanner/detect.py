@@ -137,16 +137,27 @@ def _refine_corners(outline: np.ndarray, quad: np.ndarray) -> np.ndarray:
     return refined
 
 
-def find_card(frame: np.ndarray, settings: DetectSettings) -> Optional[np.ndarray]:
-    """Finds the card's four corners in a frame.
+@dataclass
+class Detection:
+    """What one frame shows: the card's corners (if a whole card is found) and how much of the
+    frame is not mat (the still detector's "mat empty" test)."""
+
+    corners: Optional[np.ndarray]   # 4 x 2 full-frame corners, or None
+    foreground: float               # share of the detection image that differs from the mat
+    scale: float                    # detection image width / frame width
+
+
+def analyse(frame: np.ndarray, settings: DetectSettings) -> Detection:
+    """Finds the card's four corners in a frame, and the share of the frame that is not mat.
 
     Args:
         frame (np.ndarray): BGR frame of the mat.
         settings (DetectSettings): Mat colour and detection settings.
 
     Returns:
-        Optional[np.ndarray]: 4 x 2 float32 corners in full-frame pixels, ordered top-left,
-        top-right, bottom-right, bottom-left; None if no card-sized four-sided blob is found.
+        Detection: corners in full-frame pixels, ordered top-left, top-right, bottom-right,
+        bottom-left (None if no card-sized four-sided blob clear of the frame edge is found),
+        the foreground share and the detection scale.
     """
     h, w = frame.shape[:2]
     scale = min(1.0, settings.detect_width / w)
@@ -163,25 +174,32 @@ def find_card(frame: np.ndarray, settings: DetectSettings) -> Optional[np.ndarra
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    foreground = float(np.count_nonzero(mask)) / mask.size
+    none = Detection(None, foreground, scale)
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     if not contours:
-        return None
+        return none
     outline = max(contours, key=cv2.contourArea)
     area = cv2.contourArea(outline) / float(mask.shape[0] * mask.shape[1])
     if not settings.min_area_fraction <= area <= settings.max_area_fraction:
-        return None
-    # A blob touching the frame edge is a card partly out of view (or dark mat at the edge):
-    # no card, rather than a wrong outline.
+        return none
+    # A blob touching the frame edge is a card partly out of view, a hand, or dark mat at the
+    # edge: no card, rather than a wrong outline.
     x, y, bw, bh = cv2.boundingRect(outline)
     if x <= 1 or y <= 1 or x + bw >= mask.shape[1] - 1 or y + bh >= mask.shape[0] - 1:
-        return None
+        return none
     hull = cv2.convexHull(outline)
     quad = _quad(hull)
     if quad is None:
-        return None
+        return none
     quad = _order_corners(quad)
     corners = _refine_corners(outline, quad)
-    return _order_corners(corners) / scale
+    return Detection(_order_corners(corners) / scale, foreground, scale)
+
+
+def find_card(frame: np.ndarray, settings: DetectSettings) -> Optional[np.ndarray]:
+    """The card's four corners in a frame (analyse's corners), or None."""
+    return analyse(frame, settings).corners
 
 
 def warp_card(frame: np.ndarray, corners: np.ndarray) -> np.ndarray:

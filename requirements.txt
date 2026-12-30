@@ -6,3 +6,8 @@ fpdf2>=2.7.0
 segno>=1.5
 numpy>=2.0
 opencv-python-headless>=4.9
+# Scanning station web app (scanner/station.py); httpx for FastAPI's test client
+fastapi>=0.110
+uvicorn>=0.29
+websockets>=12
+httpx>=0.27
