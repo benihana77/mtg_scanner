@@ -69,6 +69,25 @@ CREATE TABLE IF NOT EXISTS price_pins (
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+-- Repricer review queue: price changes waiting for a decision, and the decisions made.
+-- At most one pending row per product (a later run refreshes it). Times are the station's local time.
+CREATE TABLE IF NOT EXISTS price_reviews (
+    review_id SERIAL PRIMARY KEY,
+    manapool_product_id VARCHAR(50) NOT NULL,
+    status VARCHAR(12) NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'approved', 'rejected', 'superseded')),
+    listed_price DECIMAL(10, 2),             -- Our listed price when proposed
+    target_price DECIMAL(10, 2) NOT NULL,    -- Proposed price
+    low_price DECIMAL(10, 2),
+    market_price DECIMAL(10, 2),
+    reason TEXT NOT NULL DEFAULT '',         -- Which limit it exceeded
+    signals TEXT NOT NULL DEFAULT '',        -- Riser signals
+    first_seen TIMESTAMP NOT NULL,
+    last_seen TIMESTAMP NOT NULL,
+    decided_at TIMESTAMP,
+    decided_price DECIMAL(10, 2)             -- Approved price (NULL when rejected or superseded)
+);
+
 -- Order pick ledger: one row per ManaPool order whose stock was deducted, written in the same
 -- transaction as the deduction, so an order is deducted only once (picklist CSVs carry no order ID
 -- and are not recorded). Copies of a recorded order are already out of `inventory`.
@@ -88,3 +107,4 @@ CREATE INDEX IF NOT EXISTS idx_inventory_location ON inventory (box_label, secti
 CREATE INDEX IF NOT EXISTS idx_inventory_scryfall ON inventory (scryfall_id);
 CREATE INDEX IF NOT EXISTS idx_inventory_product_id ON inventory (manapool_product_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_price_history_card_date ON price_history (scryfall_id, recorded_date);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_price_reviews_pending ON price_reviews (manapool_product_id) WHERE status = 'pending';

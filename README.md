@@ -113,7 +113,9 @@ Run every command from the repository root.
    - Never undercuts itself: when the lowest NM listing equals our own price (it may be our listing), the price is held, or raised if the market anchor alone is higher. Products with no ManaPool listing are skipped.
    - Changes over both review limits (30% and $0.50) need your review; everything else is applied automatically. Risers (lowest listing far above market, supply draining, market climbing) are flagged in the report.
    - Refuses to push while live ManaPool prices differ from the database (`sync --apply` fixes that); pushes price only, then reads prices back to verify.
-   - `snapshot` records daily price history (run nightly from cron, see below); pins hold or fix individual prices. TUI: [R] reprice, [P] pins.
+   - Reviews you leave for later, and those found by a preview, are saved in the `price_reviews` table. Decide them with `reviews --decide` or TUI [V]: accept, reject, or set a price. Accepted prices are rechecked (stock, pins, live price, market) and only those products are pushed. A rejected change is asked again only once the proposed price moves 10%.
+   - `snapshot` records daily price history (run nightly from cron, see below); pins hold or fix individual prices. TUI: [R] reprice, [V] reviews, [P] pins.
+   - **Nightly run (`station/nightly_reprice.py`)**: an unattended reprice with tighter review limits that stops the whole run if it looks wrong (`[nightly]` in the config). In `mode = "live"` (since 2026-12-29) it pushes the automatic changes, price only, reads them back and updates the database for the ones that read back; before pushing it writes `exports/nightly_<stamp>_undo.csv`, and `python -m station.nightly_reprice undo <file>` puts those old prices back (only where the live price is still the night's). `mode = "shadow"` pauses it: it then reports and saves reviews but pushes nothing. Over-limit changes wait in the review queue ([V]). Every pushing run (nightly, TUI [R] and [V], undo) holds one lock (`exports/reprice.lock`), so two can never push at once; the nightly run stops and notifies you if a TUI reprice is open at a prompt. Reports go to `exports/nightly_*.txt/.csv`, and the TUI main menu shows the last result. With Pushover keys in `.env` it also sends a phone summary (`station/notify.py`): silent for a normal night, with sound if the run stopped, failed or some prices did not read back. `python -m station.notify` sends a test message. `python -m tools.reprice_replay` replays the recorded price history against the limits.
 
 9. **Scryfall Mirror (`station/scryfall_mirror.py`)**:
    - `python -m station.scryfall_mirror refresh` loads Scryfall's Default Cards bulk file (about a minute); `status` shows its size and age. Refresh before intaking a newly released set.
@@ -174,6 +176,10 @@ MTG_MODE=live
 SHEET_PRINTER=Brother_HL_L2340D_series
 # Optional: store name on packing slips (logo: config/store_logo.png, git-ignored)
 STORE_NAME=Your Store Name
+
+# Pushover phone notifications (optional; both are needed)
+PUSHOVER_APP_TOKEN=
+PUSHOVER_USER_KEY=
 ```
 
 ### 4. Launch the Curses TUI
@@ -250,14 +256,19 @@ python -m station.collection_pull pull --decklist mydeck.txt --force   # pull ev
 python -m station.repricer run --preview     # plan and report only
 python -m station.repricer run               # drift check, review, confirm, push, verify
 python -m station.repricer sync [--apply]    # compare / copy live ManaPool prices into the database
+python -m station.repricer reviews [--decide]  # list / decide saved price reviews
 python -m station.repricer snapshot          # record today's price history (nightly via cron)
+python -m station.nightly_reprice            # nightly run: live pushes, or report only in shadow mode
+python -m station.nightly_reprice undo exports/nightly_<stamp>_undo.csv   # put a night's old prices back
+python -m tools.reprice_replay               # replay price history against the nightly limits (reads only)
 python -m station.repricer pin --set CMR --number 123 [--foil] [--price 2.50]
 ```
 
-Nightly jobs (crontab): price history, then the stock check (reads only):
+Nightly jobs (crontab): price history, the stock check (reads only), then the nightly repricer (live: pushes prices; run `python -m station.db` once first to create its review table):
 ```
 0 3 * * * cd /home/bbrown/mtg_scanner && venv/bin/python -m station.repricer snapshot >> exports/snapshot.log 2>&1
 10 3 * * * cd /home/bbrown/mtg_scanner && venv/bin/python -m station.stock_check >> exports/stock_check.log 2>&1
+20 3 * * * cd /home/bbrown/mtg_scanner && venv/bin/python -m station.nightly_reprice >> exports/nightly_reprice.log 2>&1
 ```
 
 ### Physical Audit

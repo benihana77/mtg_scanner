@@ -13,6 +13,7 @@ N. Building an intake sheet for one set from ManaPool's catalog, counting it, an
 8. Refreshing the local Scryfall mirror (scryfall_cards).
 9. Pulling cards for a personal collection / deck (search, decklist, ManaPool sync).
 R. Repricing listings from ManaPool market data (preview, review, push).
+V. Deciding saved price reviews (accept, reject, or set a price).
 P. Managing repricer price pins.
 """
 
@@ -28,7 +29,9 @@ from station import csv_pipeline
 from station import intake_sheet
 from station import manapool_client
 from station import mode
+from station import nightly_reprice
 from station import packing_slip
+from station import price_reviews
 from station import printing
 from station import pull_list_optimizer
 from station import repricer
@@ -801,6 +804,44 @@ def action_personal_pull(stdscr) -> None:
     show_message_box(stdscr, "Personal Pull", lines)
 
 
+def review_lines(items: List[Dict[str, Any]]) -> List[str]:
+    """One line per price change that needs a decision."""
+    return [f"{n:>2}. {i['name'][:28]:<28} {i['set_code']:<5} {'FOIL' if i['is_foil'] else 'NF':<4} "
+            f"{repricer._fmt(i['listed_cents']):>7} -> {repricer._fmt(i['target_cents']):<7} "
+            f"low {repricer._fmt(i['low'])} mkt {repricer._fmt(i['market'])} {i.get('reason', '')} {' '.join(i['signals'])}"
+            for n, i in enumerate(items, start=1)]
+
+
+def action_price_reviews(stdscr) -> None:
+    """Decides the saved price reviews; accepted prices are pushed to ManaPool and verified."""
+    stdscr.clear()
+    draw_header(stdscr, "Price Reviews")
+    stdscr.refresh()
+    try:
+        if not price_reviews.is_ready():
+            show_message_box(stdscr, "Price Reviews", [price_reviews.NOT_READY])
+            return
+        items = price_reviews.list_pending()
+        if not items:
+            show_message_box(stdscr, "Price Reviews", ["No price reviews waiting."])
+            return
+        show_paged_message(stdscr, f"{len(items)} Price Reviews", review_lines(items))
+        decisions = repricer.ask_decisions(items, lambda prompt, default: prompt_input(stdscr, prompt, default),
+                                           key="review_id")
+        if not decisions:
+            return
+        accepted = sum(1 for c in decisions.values() if c is not None)
+        if accepted and prompt_input(stdscr, f"Push {accepted} accepted prices to ManaPool now? (y/n)", "n").lower() != "y":
+            show_message_box(stdscr, "Price Reviews", ["Nothing changed; every review is still waiting."])
+            return
+        show_message_box(stdscr, "Price Reviews", ["Rechecking prices and saving your decisions..."], wait_key=False)
+        lines = repricer.decision_lines(repricer.decide_reviews(decisions))
+    except Exception as e:
+        show_message_box(stdscr, "Price Review Error", [f"Error: {e}"])
+        return
+    show_paged_message(stdscr, "Price Review Result", lines)
+
+
 def action_reprice(stdscr) -> None:
     """Runs the repricer: drift check, plan, review over-limit changes, confirm, push, verify."""
     stdscr.clear()
@@ -809,31 +850,8 @@ def action_reprice(stdscr) -> None:
     preview_only = prompt_input(stdscr, "Preview only, push nothing? (y/n)", "y").lower() == "y"
 
     def review(items: List[Dict[str, Any]]) -> Dict[str, Optional[int]]:
-        lines = [f"{n:>2}. {i['name'][:28]:<28} {i['set_code']:<5} {'FOIL' if i['is_foil'] else 'NF':<4} "
-                 f"{repricer._fmt(i['listed_cents']):>7} -> {repricer._fmt(i['target_cents']):<7} "
-                 f"low {repricer._fmt(i['low'])} mkt {repricer._fmt(i['market'])} {' '.join(i['signals'])}"
-                 for n, i in enumerate(items[:20], start=1)]
-        if len(items) > 20:
-            lines.append(f"... {len(items) - 20} more (see the report CSV)")
-        show_message_box(stdscr, f"{len(items)} Changes Need Review", lines)
-        choice = prompt_input(stdscr, "[a]ccept all, [r]eject all, [o]ne by one", "r").lower()
-        if choice == "a":
-            return {i["product_id"]: i["target_cents"] for i in items}
-        if choice != "o":
-            return {i["product_id"]: None for i in items}
-        floor = repricer._cents(repricer.load_config()["pricing"]["floor"])
-        decisions: Dict[str, Optional[int]] = {}
-        for i in items:
-            ans = prompt_input(
-                stdscr, f"{i['name'][:30]} {repricer._fmt(i['listed_cents'])} -> {repricer._fmt(i['target_cents'])}: "
-                "[a]ccept, [s]kip, or a price", "s").lower()
-            if ans == "a":
-                decisions[i["product_id"]] = i["target_cents"]
-            elif ans.replace(".", "", 1).isdigit():
-                decisions[i["product_id"]] = max(repricer._cents(ans), floor)
-            else:
-                decisions[i["product_id"]] = None
-        return decisions
+        show_paged_message(stdscr, f"{len(items)} Changes Need Review", review_lines(items))
+        return repricer.ask_decisions(items, lambda prompt, default: prompt_input(stdscr, prompt, default))
 
     def confirm(lines: List[str]) -> bool:
         show_message_box(stdscr, "Confirm Reprice", lines, wait_key=False)
@@ -853,6 +871,10 @@ def action_reprice(stdscr) -> None:
     if res["pushed"] or res["errors"]:
         lines.append(f"Pushed {res['pushed']} prices; verified {len(res['applied'])}; {len(res['mismatches'])} mismatches.")
         lines.extend(f"Error: {e[:80]}" for e in res["errors"][:3])
+    if res["queued"]:
+        lines.append(f"{res['queued']} changes saved for review: press [V] on the main menu.")
+    elif res["queued"] is None and res["summary"]["review"]:
+        lines.append(f"Undecided reviews were not saved. {price_reviews.NOT_READY}")
     show_message_box(stdscr, "Reprice Result", lines)
 
 
@@ -918,6 +940,7 @@ def main_loop(stdscr) -> None:
         ("8", "Refresh Local Scryfall Mirror (Default Cards bulk file)", action_refresh_mirror),
         ("9", "Pull Cards for Personal Collection / Deck (search or decklist)", action_personal_pull),
         ("R", "Reprice Listings from ManaPool Market Data (preview / review / push)", action_reprice),
+        ("V", "Decide Saved Price Reviews (accept / reject / set a price)", action_price_reviews),
         ("P", "Manage Repricer Price Pins", action_price_pins),
         ("Q", "Quit", None),
     ]
@@ -927,10 +950,15 @@ def main_loop(stdscr) -> None:
 
     while True:
         stdscr.clear()
-        draw_header(stdscr, "Select an action using Arrow Keys or Keys (N, 1-9, R, P, Q)")
+        draw_header(stdscr, "Select an action using Arrow Keys or Keys (N, 1-9, R, V, P, Q)")
 
         max_y, max_x = stdscr.getmaxyx()
         start_y = 4
+        try:
+            line, level = nightly_reprice.status_line(nightly_reprice.load_status(), price_reviews.count_pending())
+        except Exception:
+            line, level = "Nightly repricer: status unreadable", "alert"
+        stdscr.addstr(3, 0, f" {line}"[: max_x - 1], curses.color_pair({"ok": 4, "warn": 3, "alert": 5}[level]))
 
         stdscr.addstr(start_y, 4, "ACTIONS:", curses.color_pair(3) | curses.A_BOLD)
 
@@ -950,7 +978,7 @@ def main_loop(stdscr) -> None:
                 stdscr.addstr(y, 12, f"{label}"[: max_x - 14], curses.color_pair(1))
 
         # Hotkey guide at bottom
-        guide = "[ENTER] Select  |  [N/1-9/R/P] Direct Jump  |  [Q] Exit Station"
+        guide = "[ENTER] Select  |  [N/1-9/R/V/P] Direct Jump  |  [Q] Exit Station"
         stdscr.addstr(max_y - 2, max(2, (max_x - len(guide)) // 2), guide, curses.color_pair(1) | curses.A_DIM)
 
         stdscr.refresh()
