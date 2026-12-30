@@ -1,0 +1,20 @@
+# Scanning station web app (Section 5), started at boot. setup.sh fills in @USER@ and @REPO@ and
+# installs this as /etc/systemd/system/mtg-station.service. The camera comes from STATION_CAMERA
+# in the checkout's .env (files:<deck folder> until the Camera Module 3, then pi).
+[Unit]
+Description=MTG scanning station
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@REPO@
+ExecStart=@REPO@/venv/bin/python -m scanner.station --host 0.0.0.0 --port 8000
+Restart=on-failure
+RestartSec=5
+# The camera (M3a, later) needs the video group; the session file and logs stay in the checkout.
+SupplementaryGroups=video
+
+[Install]
+WantedBy=multi-user.target

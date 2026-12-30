@@ -80,8 +80,11 @@ benihana77/mtg_scanner/
 │   ├── shelf.py             # Shelf-order check of a session's confirmed cards
 │   ├── session.py           # Scanning session: catalog, pending card, entries, undo, totals, session file
 │   ├── confirm_log.py       # Append-only confirm log and saved crops (dev/scanner/, git-ignored)
-│   ├── station.py           # Station web app (FastAPI): camera worker, WebSocket state, MJPEG view
+│   ├── station.py           # Station web app (FastAPI): camera worker, WebSocket state, MJPEG view, /api/timings
+│   ├── timing.py            # Step timings and Pi health (temperature, throttling) for the M3a speed test
+│   ├── bench.py             # Speed test of the pipeline on a deck folder (python -m scanner.bench)
 │   └── static/              # Station page (plain HTML/JS/CSS)
+├── deploy/pi/               # Station Pi (M3a): setup.sh, systemd unit, kiosk browser, README with the steps
 ├── tools/                   # Occasional reports and maintenance (python -m tools.<module>)
 │   ├── dev_db.py            # Development copy of the live database (mtg_inventory_dev)
 │   ├── token_validation_report.py # Read-only report of tokens / non-tokens filed in the wrong place
@@ -109,7 +112,7 @@ Module Responsibilities
 `station/audit.py`: Physical audit: walk-order count sheets, count import (`.csv`/`.xlsx`) with a location check, applied-count log, and quantity-only ManaPool push with read-back.
 `station/import_live_inventory.py`: Fresh import of a ManaPool inventory export (`--inventory-csv`, required) against `scryfall_cards`, using the Set/Box map to assign boxes (preview by default, `--rebuild` to write). Also holds the shelf-order sort keys used by intake and pulls.
 `tui.py`: Keyboard-driven terminal front end: intake sheets and count screen [N], intake, pick sheets (API or CSV), browsing, relocation, diagnostics and the stock check [7], mirror refresh, personal pulls, repricing [R] and pins [P]. Shows the mode (LIVE / DEV MODE) and the latest stock check in its header and refuses to start unless the mode and database match (`mode.check_pairing`).
-`tools/dev_db.py`: `refresh` copies the live database into `mtg_inventory_dev` (pg_dump | pg_restore inside the `mtg_postgres` container; the live database is only read; `--replace` to overwrite an existing copy). `status` shows both databases. Run on the database host.
+`tools/dev_db.py`: `refresh` copies the live database into `mtg_inventory_dev` (pg_dump | pg_restore inside the `mtg_postgres` container; the live database is only read; `--replace` to overwrite an existing copy). `status` shows both databases and whether the Pi's login exists. `pi-login --db-host <address> --write-env dev/pi.env` creates the Pi's own login `mtg_station` (or gives it a new password) and writes the Pi's `.env` (dev mode, the dev copy, that login, no ManaPool or Pushover keys): it is no superuser, gets CONNECT and table read/write on `mtg_inventory_dev` only (with default privileges for tables made later, such as `card_hashes`), and CONNECT on every other database, the live one included, is revoked from PUBLIC (`mtg_admin` is a superuser, so the TUI and cron jobs are unaffected). `refresh` re-grants it on each fresh copy. Run on the database host.
 `tools/token_validation_report.py`, `tools/special_cases_report.py`: Read-only reports used during the token clean-up; kept for re-checks.
 `archive/audit_inventory.py`: One-time audit that assigned boxes to unmapped sets and produced the token extraction walk sheet (finished; not maintained).
 `archive/hashing_engine.py`: Stub with a single perceptual-hash helper, replaced by `scanner/phash.py` (which does not use `imagehash`).

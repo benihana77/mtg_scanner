@@ -46,11 +46,46 @@ function connect() {
   socket = new WebSocket(`${proto}://${location.host}/ws`);
   socket.onopen = () => { $("conn").textContent = ""; };
   socket.onclose = () => { $("conn").textContent = "reconnecting…"; setTimeout(connect, 1000); };
-  socket.onmessage = (ev) => { state = JSON.parse(ev.data); render(); };
+  socket.onmessage = (ev) => {
+    state = JSON.parse(ev.data);
+    const p = state.session && state.session.pending;
+    const frame = p ? p.frame : null;
+    if (frame !== null && frame !== speed.pendingFrame) speed.shownAt = performance.now();
+    speed.pendingFrame = frame;
+    render();
+    speedShown();
+  };
 }
 function send(action) {
   if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ action }));
 }
+
+// ------------------------------------------------------------------ speed test (M3a)
+// The page reports to /api/timings how long a new match takes to show (message to card image
+// drawn) and, every 5 s while scanning, the 95th-percentile time between drawn frames.
+
+const speed = { pendingFrame: null, shownAt: null, frames: [], last: null };
+function report(step, ms) {
+  fetch("/api/timings", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ step, ms }) }).catch(() => {});
+}
+function speedShown() {
+  if (speed.shownAt === null) return;
+  const img = $("best-image");
+  if (img.getAttribute("src") && !img.complete) return;   // reported by the load event
+  report("page_show", performance.now() - speed.shownAt);
+  speed.shownAt = null;
+}
+function speedFrame(t) {
+  if (speed.last !== null && view === "scan" && state && state.session) speed.frames.push(t - speed.last);
+  speed.last = t;
+  requestAnimationFrame(speedFrame);
+}
+setInterval(() => {
+  const f = speed.frames.sort((a, b) => a - b);
+  if (f.length > 20) report("page_frame", f[Math.floor(f.length * 0.95)]);
+  speed.frames = [];
+}, 5000);
 
 // ------------------------------------------------------------------ rendering
 
@@ -401,5 +436,9 @@ pick = async function (r) {
 };
 
 wire();
+$("best-image").addEventListener("load", () => {
+  if (speed.shownAt !== null) { report("page_show", performance.now() - speed.shownAt); speed.shownAt = null; }
+});
+requestAnimationFrame(speedFrame);
 connect();
 setInterval(() => { if (state && state.session && view === "scan") renderScan(state.session); }, 1000);

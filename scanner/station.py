@@ -16,12 +16,13 @@ import os
 import sys
 import threading
 import time
+from collections import deque
 from typing import Any, Callable, Dict, List, Optional
 
 import cv2
 import numpy as np
 
-from scanner import CONFIG_PATH, camera as camera_mod, detect, load_config, match, still
+from scanner import CONFIG_PATH, camera as camera_mod, detect, load_config, match, still, timing
 from scanner.confirm_log import ConfirmLog
 from scanner.session import CLOSED, Session, SessionError, build_catalog, open_session, recent_sets
 
@@ -100,6 +101,10 @@ class Station:
         self._pending_images: Dict[str, Any] = {}
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        # Speed test (M3a): step durations, and when the last few frames arrived, so the time from
+        # the first frame of a still run to the match on screen can be measured.
+        self.timings = timing.Timings()
+        self._frame_times: deque = deque(maxlen=max(1, self.still.settings.still_frames))
 
     # ------------------------------------------------------------------ change tracking
 
@@ -122,6 +127,7 @@ class Station:
                 # on a held card until the pending one is dealt with.
                 waiting = scanning and self.phase == still.HELD and self.session.pending is not None
             if not scanning or waiting:
+                self._frame_times.clear()   # a pause is not camera time (speed test)
                 return False
         frame = self.camera.read()
         if frame is None:
@@ -130,7 +136,12 @@ class Station:
                     self.camera_ended = True
                     self._changed()
             return False
+        t0 = time.perf_counter()
+        if self._frame_times:
+            self.timings.add("frame_interval", t0 - self._frame_times[-1])
+        self._frame_times.append(t0)
         det = detect.analyse(frame.image, self.detect_settings)
+        self.timings.add("detect", time.perf_counter() - t0)
         with self.lock:
             ready = self.matcher is not None and self.session is not None \
                 and self.session.state != CLOSED and self.session.pending is None
@@ -139,15 +150,28 @@ class Station:
             self.frame_number = frame.number
             self.corners = det.corners
             if self.phase == still.SETTLED:
-                self._match(frame, det)
+                self._match(frame, det, fresh=before != still.HELD)
             if self.phase != before:
                 self._changed()
+        t1 = time.perf_counter()
         self._make_preview(frame.image, det.corners)
+        now = time.perf_counter()
+        self.timings.add("preview", now - t1)
+        self.timings.add("frame_work", now - t0)
         return True
 
-    def _match(self, frame: camera_mod.Frame, det: detect.Detection) -> None:
+    def _match(self, frame: camera_mod.Frame, det: detect.Detection, fresh: bool = True) -> None:
+        t0 = time.perf_counter()
         crop = detect.warp_card(frame.image, det.corners)
+        t1 = time.perf_counter()
         result = self.matcher.match_card(crop, det.corners)
+        t2 = time.perf_counter()
+        self.timings.add("warp", t1 - t0)
+        self.timings.add("hash_rank", t2 - t1)
+        # From the first frame of the still run (when the card stopped) to the match. A card held
+        # behind a pending one settled long before; it is matched once the station is ready.
+        if fresh and len(self._frame_times) == self._frame_times.maxlen:
+            self.timings.add("settle_to_match", t2 - self._frame_times[0])
         cands = [(c.scryfall_id, c.distance) for c in result.candidates]
         if self.session.set_pending(result.status, cands, result.gap, frame.number):
             self._pending_images = {"frame": frame.number, "crop": crop, "image": frame.image}
@@ -501,6 +525,20 @@ def create_app(station: Station, run_worker: bool = True):
             station._changed()
         return {"ok": True, "sheet": path}
 
+    @app.get("/api/timings")
+    def get_timings():
+        return {"steps": station.timings.summary(), "health": timing.pi_health(),
+                "still_frames": station.still.settings.still_frames, "camera_fps": station.camera.fps}
+
+    @app.post("/api/timings")
+    def post_timing(body: Dict[str, Any] = Body(...)):
+        # The page reports what only it can see: how long a match takes to show, and its frame rate.
+        step, ms = str(body.get("step", "")), body.get("ms")
+        if step not in ("page_show", "page_frame") or not isinstance(ms, (int, float)) or not 0 <= ms < 60000:
+            raise HTTPException(status_code=400, detail="step must be page_show or page_frame, ms a duration")
+        station.timings.add(step, ms / 1000.0)
+        return {"ok": True}
+
     @app.get("/stream.mjpg")
     async def stream():
         async def frames():
@@ -557,8 +595,12 @@ def create_app(station: Station, run_worker: bool = True):
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    from dotenv import load_dotenv
+    load_dotenv()
+    camera_default = os.getenv("STATION_CAMERA", "").strip() or None
     ap = argparse.ArgumentParser(description="Run the scanning station web app.")
-    ap.add_argument("--camera", required=True, help="files:<deck folder> (M3 adds pi)")
+    ap.add_argument("--camera", required=camera_default is None, default=camera_default,
+                    help="files:<deck folder> (M3 adds pi); default STATION_CAMERA from .env")
     ap.add_argument("--host", default="127.0.0.1", help="address to listen on (default 127.0.0.1 only)")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--loop", action="store_true", help="play a file camera's deck again and again")

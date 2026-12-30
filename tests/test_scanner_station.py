@@ -344,6 +344,24 @@ class StationEndToEndTest(TempDirTest):
                 self.assertIsNone(self.station.session.pending)
         self.assertEqual(seen, [cd["scryfall_id"] for cd in deck["cards"]])
 
+        # Speed test (M3a): every match was timed, and the page can add what it measured.
+        timings = c.get("/api/timings").json()
+        for step in ("detect", "preview", "warp", "hash_rank", "settle_to_match"):
+            self.assertIn(step, timings["steps"])
+        self.assertEqual(timings["steps"]["warp"]["n"], len(seen))
+        self.assertEqual(c.post("/api/timings", json={"step": "page_show", "ms": 120}).status_code, 200)
+        self.assertEqual(c.get("/api/timings").json()["steps"]["page_show"]["median_ms"], 120.0)
+        self.assertEqual(c.post("/api/timings", json={"step": "detect", "ms": 1}).status_code, 400)
+        self.assertEqual(c.post("/api/timings", json={"step": "page_show", "ms": "x"}).status_code, 400)
+
+        # The offline benchmark plays the same deck and finds every card.
+        from scanner import bench
+        result = bench.run(self.deck_dir, "TST", index=self.index)
+        self.assertEqual(result["frames"], len(deck["frames"]))
+        self.assertEqual(result["steps"]["warp"]["n"], len(deck["cards"]))
+        self.assertIsNotNone(result["estimate"])
+        self.assertIn("Settle to match", bench.report(result))
+
         state = c.get("/api/state").json()
         self.assertEqual(state["session"]["totals"]["copies"], 1 + 1 + 3 + 1 + 1 + 1)
         self.assertEqual(state["session"]["totals"]["aside"], 1)

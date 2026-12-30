@@ -9,16 +9,24 @@ computer that hosts the container. `status` shows both databases.
 A checkout works on the copy with DB_NAME=mtg_inventory_dev and MTG_MODE=dev in its `.env`;
 dev mode never opens the live database and never writes to ManaPool (station/mode.py).
 
+The scanning station's Pi has its own login (`PI_ROLE`, M3a) that can open only the copy, so even
+a misconfigured Pi cannot reach live inventory. `pi-login` creates it (or gives it a new password)
+and writes the Pi's `.env`; `refresh` grants it again on the new copy, because a fresh copy is a
+new database. The role is not a superuser, and CONNECT on every other database is revoked from
+PUBLIC (the owner `mtg_admin` is a superuser, so the TUI, cron jobs and this tool are unaffected).
+
 Usage:
     python -m tools.dev_db status
     python -m tools.dev_db refresh [--replace] [--target mtg_inventory_dev]
+    python -m tools.dev_db pi-login --db-host 192.168.0.159 --write-env dev/pi.env
 """
 
 import argparse
 import os
+import secrets
 import subprocess
 import sys
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import psycopg2
 from psycopg2 import sql
@@ -26,6 +34,7 @@ from psycopg2 import sql
 from station import db, mode
 
 CONTAINER = os.getenv("PG_CONTAINER", "mtg_postgres")
+PI_ROLE = "mtg_station"   # The Pi's login: the development copy only
 
 
 def _connect(dbname: str) -> psycopg2.extensions.connection:
@@ -103,7 +112,125 @@ def refresh(target: str = mode.DEV_DB_NAME, replace: bool = False) -> Dict[str, 
     if dump.returncode != 0 or restore.returncode != 0:
         raise RuntimeError(f"Copy failed (pg_dump exit {dump.returncode}, pg_restore exit {restore.returncode}): "
                            f"{(dump_err + restore.stderr).strip()[-1000:]}")
+    if role_exists(PI_ROLE):
+        grant_pi(target)
     return describe(target) or {}
+
+
+# ---------------------------------------------------------------------- the Pi's login
+
+def role_exists(role: str) -> bool:
+    """Returns True if a login role called `role` exists."""
+    conn = _connect("postgres")
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s;", (role,))
+            return cur.fetchone() is not None
+    finally:
+        conn.close()
+
+
+def lockdown_statements(databases: List[str], target: str, role: str = PI_ROLE) -> List[sql.Composed]:
+    """Server-wide statements that keep `role` out of every database but `target`.
+
+    New databases give CONNECT to PUBLIC, so it is revoked from PUBLIC on every other database
+    (the live one included) and granted to `role` on `target` alone.
+
+    Args:
+        databases (List[str]): Every database that accepts connections.
+        target (str): The development copy, the one database `role` may open.
+        role (str): The Pi's login.
+
+    Raises:
+        ValueError: If `target` is the live database.
+    """
+    if target == mode.LIVE_DB_NAME:
+        raise ValueError(f"The Pi's login cannot be granted the live database '{mode.LIVE_DB_NAME}'.")
+    out = [sql.SQL("REVOKE CONNECT ON DATABASE {} FROM PUBLIC, {};").format(sql.Identifier(d), sql.Identifier(role))
+           for d in databases if d != target]
+    out.append(sql.SQL("GRANT CONNECT ON DATABASE {} TO {};").format(sql.Identifier(target), sql.Identifier(role)))
+    return out
+
+
+def table_statements(role: str = PI_ROLE) -> List[sql.Composed]:
+    """Grants inside the development copy: read and write its tables (it is only a copy), no DDL.
+
+    Tables the owner creates later (card_hashes, prepared again after a refresh) get the same
+    grants through default privileges, which belong to this database only.
+    """
+    r, owner = sql.Identifier(role), sql.Identifier(db.DB_USER)
+    return [sql.SQL("GRANT USAGE ON SCHEMA public TO {};").format(r),
+            sql.SQL("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {};").format(r),
+            sql.SQL("GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO {};").format(r),
+            sql.SQL("ALTER DEFAULT PRIVILEGES FOR ROLE {} IN SCHEMA public "
+                    "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {};").format(owner, r),
+            sql.SQL("ALTER DEFAULT PRIVILEGES FOR ROLE {} IN SCHEMA public "
+                    "GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO {};").format(owner, r)]
+
+
+def grant_pi(target: str = mode.DEV_DB_NAME, role: str = PI_ROLE) -> None:
+    """Lets `role` open `target` (and its tables) and no other database.
+
+    Raises:
+        ValueError: If `target` is the live database.
+    """
+    admin = _connect("postgres")
+    admin.autocommit = True
+    try:
+        with admin.cursor() as cur:
+            cur.execute("SELECT datname FROM pg_database WHERE datallowconn;")
+            databases = [r[0] for r in cur.fetchall()]
+            for stmt in lockdown_statements(databases, target, role):
+                cur.execute(stmt)
+    finally:
+        admin.close()
+    conn = _connect(target)
+    conn.autocommit = True
+    try:
+        with conn.cursor() as cur:
+            for stmt in table_statements(role):
+                cur.execute(stmt)
+    finally:
+        conn.close()
+
+
+def create_pi_login(target: str = mode.DEV_DB_NAME, role: str = PI_ROLE) -> str:
+    """Creates the Pi's login, or gives it a new password, and grants it `target` only.
+
+    Returns:
+        str: The new password (written to the Pi's .env, never printed).
+    """
+    password = secrets.token_urlsafe(24)
+    admin = _connect("postgres")
+    admin.autocommit = True
+    try:
+        with admin.cursor() as cur:
+            verb = "ALTER" if role_exists(role) else "CREATE"
+            cur.execute(sql.SQL(verb + " ROLE {} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION "
+                                "PASSWORD %s;").format(sql.Identifier(role)), (password,))
+    finally:
+        admin.close()
+    grant_pi(target, role)
+    return password
+
+
+def pi_env(db_host: str, password: str, target: str = mode.DEV_DB_NAME, role: str = PI_ROLE) -> str:
+    """The Pi's .env: the development copy, dev mode, the Pi's login and no ManaPool token."""
+    lines = [
+        "# Scanning station Pi (M3a): dev mode on the development copy. No ManaPool token until go-live.",
+        "MTG_MODE=dev",
+        f"DB_HOST={db_host}",
+        f"DB_PORT={db.DB_PORT}",
+        f"DB_NAME={target}",
+        f"DB_USER={role}",
+        f"DB_PASS={password}",
+    ]
+    agent = os.getenv("SCRYFALL_USER_AGENT", "").strip()
+    if agent:
+        lines.append(f"SCRYFALL_USER_AGENT={agent}")
+    lines.append("# Camera for the station service: files:<deck folder> until the Camera Module 3, then pi")
+    lines.append("STATION_CAMERA=files:dev/decks/NEO-40")
+    return "\n".join(lines) + "\n"
 
 
 def _print_db(label: str, name: str, info: Optional[Dict[str, Any]]) -> None:
@@ -126,9 +253,28 @@ def main() -> None:
     p_refresh.add_argument("--replace", action="store_true", help="Drop and replace an existing copy")
     p_status = sub.choices["status"]
     p_status.add_argument("--target", default=mode.DEV_DB_NAME, help=f"Development database (default {mode.DEV_DB_NAME})")
+    p_pi = sub.add_parser("pi-login", help=f"Create the Pi's login ({PI_ROLE}, dev copy only) and write its .env")
+    p_pi.add_argument("--db-host", required=True, help="Address the Pi uses to reach this computer's database")
+    p_pi.add_argument("--write-env", required=True, help="File to write the Pi's .env to (e.g. dev/pi.env)")
+    p_pi.add_argument("--target", default=mode.DEV_DB_NAME, help=f"Development database (default {mode.DEV_DB_NAME})")
     args = parser.parse_args()
 
-    if args.command == "refresh":
+    if args.command == "pi-login":
+        if not database_exists(args.target):
+            print(f"Error: {args.target} does not exist; run refresh first.", file=sys.stderr)
+            sys.exit(1)
+        try:
+            password = create_pi_login(args.target)
+        except ValueError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+        os.makedirs(os.path.dirname(os.path.abspath(args.write_env)), exist_ok=True)
+        fd = os.open(args.write_env, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(pi_env(args.db_host, password, args.target))
+        print(f"Login {PI_ROLE} can open {args.target} only. The Pi's .env is in {args.write_env} "
+              "(copy it to the Pi as .env; running this again changes the password).")
+    elif args.command == "refresh":
         print(f"Copying {mode.LIVE_DB_NAME} into {args.target} (the live database is only read)...")
         try:
             info = refresh(args.target, replace=args.replace)
@@ -139,6 +285,7 @@ def main() -> None:
     else:
         _print_db("Live", mode.LIVE_DB_NAME, describe(mode.LIVE_DB_NAME))
         _print_db("Dev ", args.target, describe(args.target))
+        print(f"Pi login {PI_ROLE}: {'exists' if role_exists(PI_ROLE) else 'not created (pi-login)'}")
 
 
 if __name__ == "__main__":
