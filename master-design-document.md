@@ -6,7 +6,7 @@ Master Design Document & Technical Specification (v2)
 🤖 Prompt Engineering Directives for LLM Coding Agents
 When executing tasks within this repository, all LLM coding agents MUST adhere to the following operational directives:
 Role & Mindset: Act as a Senior Systems and Computer Vision Engineer specializing in embedded Linux (Raspberry Pi), real-time OpenCV processing, FastAPI, and PostgreSQL database pipelines.
-Hardware-First Constraint Rule: DO NOT attempt to replace physical hardware constraints (e.g., cross-polarization, dark scanning mats, pre-sorted batches) with complex machine learning or auto-grading algorithms. Software design MUST assume fixed lighting and NM (Near Mint) condition hardcoding.
+Hardware-First Constraint Rule: DO NOT attempt to replace physical hardware constraints (e.g., cross-polarization, a solid-colour scanning mat, pre-sorted batches) with complex machine learning or auto-grading algorithms. Software design MUST assume fixed lighting and NM (Near Mint) condition hardcoding.
 Incremental Execution: Implement features step-by-step according to Section 8 (Implementation Roadmap). Do not refactor unrelated files or modules unless explicitly instructed.
 Code Quality Standards:
 Write clean, production-grade Python 3.12+ code.
@@ -31,12 +31,12 @@ Identical Stacks: The workflow handles consecutive identical cards (e.g., 10+ co
 2. Hardware Architecture & Rig Specifications
 Component	Specification	Technical Function
 Compute Node	Raspberry Pi 4, 4 GB (two owned: one for the station, one kept as a spare with a copy of the station's SD card), current Raspberry Pi OS 64-bit, on the official 5.1V 3A USB-C supply. No Pi 5 is owned: if the Pi 4 still misses the speed target (Section 4) after tuning (e.g. finding the card in a low-resolution preview stream and hashing only the full-resolution crop), or the kiosk browser struggles, a Pi 5 is bought then; the code is unchanged, but it needs its own camera cable (22-pin to 15-pin) and a 5A supply	Runs the camera, matching, the station web app (FastAPI) and the full-screen browser showing it
-Camera Module	Raspberry Pi Camera Module 3 Standard (12MP Sony IMX708, autofocus, 75° FoV), on the Pi's CSI port (`picamera2`). Bought first (M1)	Mounted downward on a copy stand 8–12 inches overhead
-Illumination	Microscope LED Ring Light, ideally USB-powered	Surrounds the camera lens to provide direct, uniform lighting
+Camera Module	Raspberry Pi Camera Module 3 Standard (12MP Sony IMX708, autofocus, 75° FoV), on the Pi's CSI port (`picamera2`). On order; all camera code is designed for this module. The owned Camera Module 2 NoIR (no IR filter, so its colours are off under normal light) is not used for the photo library or tuning	Mounted downward on a copy stand 8–12 inches overhead
+Illumination	Microscope LED Ring Light, ideally USB-powered. Being ordered by the user (with the polarizer, stand and mat), for M3	Surrounds the camera lens to provide direct, uniform lighting
 Optics / Polarization	Linear polarizing film sheet	Two pieces 90° cross-rotated (one over the lens, one over the ring light) to cancel glare. This also hides foil shine, so foil status is set by the operator (Section 5)
-Scanning Bed	Plain matte black playmat	Provides high optical contrast against card borders for OpenCV edge detection
-Operator Screen	Raspberry Pi Touch Display 2 (7-inch, DSI)	Shows the station web page full screen; touch handles session setup, review and listing
-Input Controller	USB numpad (standard 17-key)	Quantity entry and confirmation while scanning (Section 5)
+Scanning Bed	Plain matte medium-green playmat (solid colour, no print or contrasting stitched edge), being ordered by the user; mid-grey is the fallback. Chosen 2026-12-29 instead of black: NEO and most modern sets have black borders, which vanish on a black mat	The card is found by its colour distance from the mat, so black and white borders both stand out (Section 4). Matte, so the polarizers keep glare off it
+Operator Screen	Raspberry Pi Touch Display 2 (7-inch, 720×1280, DSI), owned	Shows the station web page full screen; touch handles session setup, review and listing
+Input Controller	USB numpad (standard 17-key), owned	Quantity entry and confirmation while scanning (Section 5)
 Copy Stand	Bought, or built from wood	Holds the camera and ring light over the mat
 Database Host	The home computer (VM at 192.168.0.159, DHCP address to be reserved in the router), PostgreSQL in Docker	The Pi connects to it over the home network; over the internet later through a private VPN (e.g. Tailscale), never an open port
 Approved budget: about $150–200 for the rig on top of the camera (about $25); prices to be checked before buying.
@@ -65,7 +65,15 @@ benihana77/mtg_scanner/
 │   ├── repricer.py          # Repricer: ManaPool market-data pricing, risers, price history snapshots, pins
 │   ├── audit.py             # Physical audit: count sheets, count import, ManaPool quantity push
 │   └── import_live_inventory.py # Fresh import of a ManaPool export against scryfall_cards (preview, or --rebuild)
-├── scanner/                 # [PLANNED, M1–M5] Scanning station: camera, matching, station web app (Section 5)
+├── scanner/                 # Scanning station (Sections 4–5); M1 built, web app (M2) and Pi camera backend (M3) [PLANNED]
+│   ├── __init__.py          # Settings (config/scanner.toml) and the image cache path
+│   ├── images.py            # Scryfall image URLs, image versions, download cache (cache/scryfall/, git-ignored)
+│   ├── phash.py             # Whole-card pHash (256-bit default, 64-bit compared), normalized size and trim
+│   ├── detect.py            # Card found by colour distance from the mat, line-fitted corners, perspective warp
+│   ├── match.py             # In-memory set index, Hamming ranking, matched / ambiguous / no-match / no-card
+│   ├── hashes.py            # card_hashes: set preparation (prepare / status CLI) and loading a set's index
+│   ├── synth.py             # Synthetic camera frames for testing (mat, tilt, rotation, glare, blur, cast, noise)
+│   └── evaluate.py          # Whole-set matching evaluation on synthetic frames, report under dev/scanner/
 ├── tools/                   # Occasional reports and maintenance (python -m tools.<module>)
 │   ├── dev_db.py            # Development copy of the live database (mtg_inventory_dev)
 │   ├── token_validation_report.py # Read-only report of tokens / non-tokens filed in the wrong place
@@ -76,6 +84,7 @@ benihana77/mtg_scanner/
 ├── tests/                   # unittest suites (python -m unittest discover -s tests)
 └── config/
     ├── repricer.toml        # Repricer settings (adjustment, floor, review limits, riser thresholds)
+    ├── scanner.toml         # Scanner settings (mat colour, detection, method, candidates, no-match and ambiguity cutoffs)
     └── set_box_map.csv      # Set -> physical box (M1..M19) mapping
 ```
 Module Responsibilities
@@ -95,7 +104,8 @@ Module Responsibilities
 `tools/dev_db.py`: `refresh` copies the live database into `mtg_inventory_dev` (pg_dump | pg_restore inside the `mtg_postgres` container; the live database is only read; `--replace` to overwrite an existing copy). `status` shows both databases. Run on the database host.
 `tools/token_validation_report.py`, `tools/special_cases_report.py`: Read-only reports used during the token clean-up; kept for re-checks.
 `archive/audit_inventory.py`: One-time audit that assigned boxes to unmapped sets and produced the token extraction walk sheet (finished; not maintained).
-`archive/hashing_engine.py`: Stub with a single perceptual-hash helper. The capture, contour, warp and matching pipeline in Section 4 is not built; it will live in `scanner/`.
+`archive/hashing_engine.py`: Stub with a single perceptual-hash helper, replaced by `scanner/phash.py` (which does not use `imagehash`).
+`scanner/` (M1): `python -m scanner.hashes prepare <SET>` hashes a set's non-token printings from Scryfall's `normal` front-face images into `card_hashes` (only rows whose method or image version changed; `--force` redoes all; `status` counts them). `python -m scanner.evaluate <SET>` makes synthetic frames of every printing from its `large` image (so a test never matches a card against its own pixels) on green, grey and black mats at mild, moderate and harsh levels, matches them with every method, and writes a report and per-frame CSV to `dev/scanner/` (`--quick`: one moderate green frame per printing; `--save-frames N` keeps some frames to look at). Needs `numpy` and `opencv-python-headless`. `tools/dev_db.py refresh --replace` rebuilds the dev database from live, which has no `card_hashes` until M6, so sets are prepared again afterwards (from the image cache, without downloading).
 `docker-compose.yml`: Provisions the persistent PostgreSQL instance.
 ---
 3a. Physical Storage Model
@@ -123,7 +133,7 @@ Inventory reconciliation (October 2026, completed):
 - A physical audit (`station/audit.py`) counted drifted, sampled and $1+ listings; counts matched the database except in SOI and BFZ. SOI and BFZ were dropped from the database and set to 0 on ManaPool for a clean relist (pending; product list in `audits/dropped_sets_2026-10-21_SOI_BFZ.csv`, rows in `backups/pg_dump_pre_drop_20261021-104925.dump`).
 - The remaining 828 uncounted listings were counted and pushed. On 2026-10-30 ManaPool and the database matched exactly and the database was declared final (`backups/pg_dump_locked_20261030-101257.dump`).
 ---
-4. Computer Vision & Perceptual Hashing Pipeline (planned: M1–M2, `scanner/`)
+4. Computer Vision & Perceptual Hashing Pipeline (planned: built in M1 against distorted Scryfall images, tuned on real photos in M4, `scanner/`)
 ```
 ┌─────────────────┐     ┌──────────────────┐     ┌─────────────────────┐
 │ Camera Capture  │ ──> │ Still Card +     │ ──> │ Perspective Warp    │
@@ -136,15 +146,15 @@ Inventory reconciliation (October 2026, completed):
 │ Match+Candidates│     │ Rank (one set)   │     │ (whole card)        │
 └─────────────────┘     └──────────────────┘     └─────────────────────┘
 ```
-Reference Hashes: stored in the `card_hashes` table (Section 6, created in M2), one row per printing, keyed by Scryfall ID, with the matching-method version and the Scryfall image version each hash came from. The first session of a set that has no hashes downloads that set's Scryfall images (about 110 KB each: about 57 MB for NEO's 515 printings, roughly 1–2 minutes including hashing, once per set) and stores the hashes, with a progress bar on the station screen. Later sessions load them in one query (about 8 KB for a set) and keep them in memory. Only rows whose method or image version changed are recalculated. The home computer can prepare a set ahead of time from the CLI and keeps a git-ignored image cache for development; the station keeps no image copies (the browser loads match images from Scryfall's image server and caches them).
-Frame Capture: `picamera2` video feed from the Camera Module 3.
+Reference Hashes: stored in the `card_hashes` table (Section 6, created in M1), one row per printing (front face only: cards are sorted and placed by their front face), keyed by Scryfall ID, with the matching-method version and the Scryfall image version each hash came from. The first session of a set that has no hashes downloads that set's Scryfall images (about 110 KB each: about 57 MB for NEO's 515 printings, roughly 1–2 minutes including hashing, once per set) and stores the hashes, with a progress bar on the station screen. Later sessions load them in one query (32 bytes a printing: about 16 KB for NEO) and keep them in memory. Only rows whose method or image version changed are recalculated. The home computer can prepare a set ahead of time from the CLI and keeps a git-ignored image cache for development; the station keeps no image copies (the browser loads match images from Scryfall's image server and caches them).
+Frame Capture: `picamera2` video feed from the Camera Module 3 (backend built in M3). Until then a fake camera backend reads image files through the same interface (M1–M2).
 Still-Card Detection: a match is attempted once a card has sat still on the mat. After each confirm, the next match is armed only after the mat has been seen empty, so one card cannot be counted twice and two identical cards scanned one after the other are both counted.
-Card Boundary Detection: grayscale, Gaussian blur, threshold, and the primary 4-corner contour on the black mat.
-Perspective Transformation: 4-point transform to a normalized card rectangle.
-Image Hashing & Lookup: perceptual hash of the whole card, ranked by Hamming distance against the session set's hashes; the best match and the next candidates go to the station screen. A second check (frame edges, or reading the collector number) is added only if the NEO test shows it is needed. Extended-art printings (same art, wider frame) are the expected weak spot.
+Card Boundary Detection (built in M1, `scanner/detect.py`): on a copy of the frame scaled to 1152 px wide, each pixel's colour distance from the mat colour (`[mat]` in `config/scanner.toml`; set in M3 by sampling the empty mat under the ring light) is thresholded (Otsu's method, capped by the mat's own spread so a frame colour close to the mat cannot split the card). The largest card-sized blob is reduced to four sides, a line is fitted to each side away from the rounded corners, and the corners are where neighbouring lines meet. The mat is a solid medium green (Section 2): on synthetic frames the corners land within about 1–3 px on green and grey mats, while on a black mat the black border cannot be told from the mat and the art box is found instead.
+Perspective Transformation: 4-point transform of the full-resolution frame to the normalized card size, 488 × 680 (Scryfall's `normal` size). Cards are always placed upright, so the crop is hashed one way only.
+Image Hashing & Lookup: perceptual hash (pHash, 256 bits: method `phash16-v1`; the 64-bit `phash8-v1` is kept for comparison) of the whole card after trimming 2.5% from each side (inside the black border, so the rounded corners are left out and the bottom text line stays in for a possible collector-number check), ranked by Hamming distance against the session set's hashes; the best match and the next candidates go to the station screen. A best distance above `no_match_distance` is "no match in this set"; a best match closer than `ambiguous_gap` to a printing with another name is flagged to check (other printings of the same name are picked with `*`). Both values are in `config/scanner.toml`, set from the evaluation report and measured again on real photos in M4. A second check (frame edges, or reading the collector number) is added only if the NEO test shows it is needed. Extended-art printings (same art, wider frame) are the expected weak spot.
 Accuracy Target (NEO test set): the right printing is the top match for 95% of cards and in the top 3 for 99%; the match appears within about 1 second of the card settling, on the Pi 4. Missing the speed target after tuning is the signal to buy a Pi 5 (Section 2). Every confirm is logged with the rank and distance of the accepted candidate, so accuracy is measured by normal use, and the same log later decides whether auto-accept is safe.
 ---
-5. Scanning Station (planned: M3–M5, `scanner/`)
+5. Scanning Station (planned: M2 in dev mode with a fake camera, M3 on the Pi with the real camera, M5 listing, `scanner/`)
 Scope: the station lists new inventory and takes over the whole listing flow: start a set, scan, review, prices, box allocation and the ManaPool push with read-back. The TUI keeps orders, personal pulls, repricing, pins, audits, relocation and the mirror refresh, and keeps its own listing (intake sheets [N], CSV ingest [1]) as a backup.
 Architecture: the Pi runs a checkout of this repository and calls `station/` directly against the database on the home computer, with its own ManaPool API key and `.env` (`DB_HOST`, `DB_NAME`, `MTG_MODE`). The station web app (FastAPI, plain HTML/JS, no build step) is served by the Pi, starts at boot (systemd) and is shown full screen on the touch display; any other device on the network can open the same page.
 Sessions: one set per session. The operator types the set code and the station builds the set's catalog with prices exactly like `intake_sheet new` (NM English, non-foil and foil rows, tokens excluded, repricer-rule prices from the current feed; a session open more than 24 h refreshes its prices except hand-edited ones). Matching only looks at that set's printings. An open session is a file on the Pi, saved after every card, so a network drop or a restarted home computer does not interrupt scanning; starting a session and listing need the network.
@@ -240,6 +250,16 @@ CREATE TABLE IF NOT EXISTS picked_orders (
     missing JSONB NOT NULL DEFAULT '[]'      -- Order lines not found in stock (nothing deducted for them)
 );
 
+-- Scanner reference hashes: one row per printing (front face) and matching method (Section 4)
+CREATE TABLE IF NOT EXISTS card_hashes (
+    scryfall_id VARCHAR(50) NOT NULL REFERENCES scryfall_cards(scryfall_id),
+    method VARCHAR(30) NOT NULL,             -- Matching method + version, e.g. phash16-v1
+    image_version VARCHAR(30) NOT NULL,      -- Scryfall image URL timestamp the hash came from
+    hash BYTEA NOT NULL,                     -- Packed hash bits (32 bytes for phash16)
+    computed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (scryfall_id, method)
+);
+
 -- Performance Indexes
 CREATE INDEX IF NOT EXISTS idx_scryfall_cards_lookup ON scryfall_cards (set_code, collector_number);
 CREATE INDEX IF NOT EXISTS idx_scryfall_cards_name ON scryfall_cards (name);
@@ -253,7 +273,7 @@ Catalog model: `scryfall_cards` replaces the former `cards` table and is the sin
 Double-sided token combos: `back_scryfall_id` holds the back face of a ManaPool combo product and is NULL for every other card (see Section 3a).
 Order pick ledger (added 2026-11-04): `picked_orders` records each live ManaPool order whose stock was deducted (rows taken and lines missing as JSONB), so an order is deducted only once (Section 7). Rows are never removed; an order that has shipped simply stops appearing in the `needs_shipping` list. Created by `python -m station.db` (idempotent).
 No synthetic IDs: a card that cannot be resolved against `scryfall_cards` (after a refresh) is refused at intake/import and listed in the run summary. A `custom_cards` table will only be added if such rows turn out to be a real need.
-Card hashes (approved 2026-11-23, created in M2): `card_hashes` keyed by `scryfall_id` (→ `scryfall_cards`), holding each printing's perceptual hash, the matching-method version and the Scryfall image version it came from (Section 4). Hashes are not stored in `scryfall_cards`.
+Card hashes (approved 2026-11-23, created in M1): `card_hashes` keyed by (`scryfall_id` → `scryfall_cards`, `method`), one row per printing (front face) and method, so two methods can be compared side by side: `image_version` (the `?timestamp` of the Scryfall image URL the hash came from), `hash` (BYTEA, 32 bytes for `phash16-v1`), `computed_at` (Section 4). Hashes are not stored in `scryfall_cards`. Created in the dev database in M1; the live database gets it at M6 (`python -m station.db`).
 Migration: completed 2026-10-19. The old `cards` table and synthetic `mp-<set>-<num>` IDs were replaced by the token clean-up fresh import (Section 3a); the live database has no `cards` table.
 Repricer (`station/repricer.py`, settings in `config/repricer.toml`) — replaces ManaPool's bulk pricer
 Market data: ManaPool's public `GET /prices/singles` feed (one unauthenticated request covering every in-stock single, refreshed about hourly, keyed by Scryfall ID, prices in cents). Feed data older than `[feed] max_age_hours` is refused.
@@ -306,10 +326,10 @@ M2	C21	Sec-1	1	Sol Ring	263	NF	B
 8. Implementation Roadmap
 [ ] Scanning Station (planned 2026-11-23; replaces the former Phases 1–4: jig, frame grabber, hashing engine, web dashboard). One branch and PR per milestone. Test set: NEO (515 printings of 287 names: 115 showcase, 73 extended art, 42 double-faced), from unlisted stock, kept out of live inventory until M6.
 [x] M0: Plan and dev safety — done (2026-11-23): this document rewritten for the station plan (Sections 2, 4, 5, 6 and this roadmap); `station/mode.py` dev/live guard (database connections, ManaPool writes, TUI start check and header, separate `dev/` files, no upload CSVs, marked sheets); verified end to end: a dev-mode ingest with the push on changed only the dev database, sent no ManaPool write, and left the live database, live listing and live files byte-for-byte unchanged; `tools/dev_db.py`, and `mtg_inventory_dev` created from the live database (12,499 rows, 44,247 copies, matching live).
-[ ] M1: Pi 4 set up (64-bit OS, repository checkout, `.env` pointing at the dev database, the database host's address reserved in the router). The Pi gets its own database login that can open only the dev copy (`tools/dev_db.py refresh` re-grants it), and no ManaPool token until go-live, so even a misconfigured Pi cannot reach live inventory; Camera Module 3 on a makeshift mount; capture script; a library of NEO photos to develop against. Hardware: camera.
-[ ] M2: Matching engine (still-card detection, contour, warp, hash, candidate ranking), built and tested on the home computer against the NEO photos; `card_hashes` table and set preparation. Hardware: camera.
-[ ] M3: Station web app on the Pi in dev mode: start a session, scanning screen, numpad with the configurable key map, undo, totals and review; the confirm log starts. Hardware: camera.
-[ ] M4: Rig built (ring light, polarizer, stand, mat, touch display, numpad); lighting tuned; accuracy measured against Section 4's target. Hardware: full rig.
+[x] M1: Reference hashes and matching engine, built and tested on the home computer — done (2026-12-29): the `card_hashes` table and set preparation from Scryfall images; contour, perspective warp, pHash and Hamming ranking; tested against Scryfall images distorted on purpose (rotation, perspective tilt, blur, glare spot, colour cast). Hardware: none. NEO result (13,905 synthetic frames, `phash16-v1`): green mat, mild + moderate, twins excluded: top-1 99.7%, top-3 100% (pass); green harsh 98.9% / 99.6%; grey mat mild + moderate 99.0–99.9% top-1, harsh 95.0%; black mat 82–87% top-1 (the black border is not found, confirming the green mat). Every remaining green miss is a same-name double-faced printing (regular vs extended-art saga), resolved with `*`. The 64-bit `phash8-v1` scored 93.9% top-1 on green moderate, so 256 bits stays. No card from another set came closer than 60 bits; right matches were within 24 bits in 99% of frames: `no_match_distance = 42`, `ambiguous_gap = 10` (provisional, measured again in M4). Detection + warp about 44 ms a frame on the home computer, hash 1 ms, ranking 0.3 ms.
+[ ] M2: Station web app in dev mode on the home computer, with a fake camera backend that reads image files: still-card detection (card settled, mat seen empty) on image sequences, start a session, scanning screen, numpad with the configurable key map, undo, totals and review; the confirm log starts. Hardware: numpad (owned).
+[ ] M3: The rig. Pi 4 set up (64-bit OS, repository checkout, `.env` pointing at the dev database, the database host's address reserved in the router). The Pi gets its own database login that can open only the dev copy (`tools/dev_db.py refresh` re-grants it), and no ManaPool token until go-live, so even a misconfigured Pi cannot reach live inventory. Camera Module 3, ring light, polarizer, stand and mat assembled with the touch display and numpad; lighting tuned; the real `picamera2` camera backend. Hardware: full rig.
+[ ] M4: The NEO photo library shot on the production rig and labelled; matching tuned to Section 4's accuracy target (95% top-1, 99% top-3, about 1 s on the Pi 4); speed check on the Pi 4 (a Pi 5 is bought only if it misses after tuning). Hardware: full rig.
 [ ] M5: Listing from the station in dev mode: shelf-order check, preview and push flow (payload shown, nothing sent). Hardware: full rig.
 [ ] M6: Go live: `MTG_MODE=live` on the live database; the NEO test cards become the station's first real listing; read-back verified, and ManaPool and the database still match. Hardware: full rig.
 Later (outside this phase): use over the internet through a private VPN, a motorized feeder, token sessions on the station, auto-accept of confident matches, a Pi 5 (bought only if the Pi 4 misses the speed target).

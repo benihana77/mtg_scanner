@@ -1,0 +1,27 @@
+# Scanning station settings (scanner/). Colours are [blue, green, red], 0-255.
+
+[mat]
+# Colour of the empty mat. A solid matte medium-green mat is planned; M3 replaces this
+# value with one sampled from the real mat under the ring light (scanner.detect.sample_mat_colour).
+colour_bgr = [70, 130, 60]
+
+[detect]
+# The card is found on a copy of the frame scaled to this width; the warp uses the full frame.
+detect_width = 1152
+# The card must cover this share of the frame (rejects specks and a frame-filling hand).
+min_area_fraction = 0.04
+max_area_fraction = 0.90
+
+[match]
+# Hash used for matching (scanner.phash.METHODS).
+method = "phash16-v1"
+# Candidates shown after the best match.
+candidates = 5
+# Provisional values from the NEO run on synthetic frames (2026-12-29); measured again on real
+# photos in M4. Right matches: 99% within 24 bits, cards from other sets: never closer than 60.
+# Best distance above this: "no match in this set".
+no_match_distance = 42
+# Best match closer than this to the nearest card with another name: shown as "check candidates".
+# No wrong-name top match happened on synthetic frames; right matches were at least 42 bits clear
+# of any other name in 99% of frames, so 10 flags almost none of them.
+ambiguous_gap = 10

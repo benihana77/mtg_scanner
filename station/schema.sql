@@ -99,6 +99,18 @@ CREATE TABLE IF NOT EXISTS picked_orders (
     missing JSONB NOT NULL DEFAULT '[]'      -- Order lines not found in stock (nothing deducted for them)
 );
 
+-- Scanner reference hashes: one row per printing (front face) and matching method, made from the
+-- Scryfall image whose version (the image URL's ?timestamp) is stored, so only rows whose method or
+-- image changed are recalculated (scanner/hashes.py).
+CREATE TABLE IF NOT EXISTS card_hashes (
+    scryfall_id VARCHAR(50) NOT NULL REFERENCES scryfall_cards(scryfall_id),
+    method VARCHAR(30) NOT NULL,             -- Matching method + version, e.g. phash16-v1
+    image_version VARCHAR(30) NOT NULL,      -- Scryfall image URL timestamp the hash came from
+    hash BYTEA NOT NULL,                     -- Packed hash bits (32 bytes for phash16)
+    computed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (scryfall_id, method)
+);
+
 -- Performance Indexes
 CREATE INDEX IF NOT EXISTS idx_scryfall_cards_lookup ON scryfall_cards (set_code, collector_number);
 CREATE INDEX IF NOT EXISTS idx_scryfall_cards_name ON scryfall_cards (name);
