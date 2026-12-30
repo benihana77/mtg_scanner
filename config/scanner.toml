@@ -25,3 +25,40 @@ no_match_distance = 42
 # No wrong-name top match happened on synthetic frames; right matches were at least 42 bits clear
 # of any other name in 99% of frames, so 10 flags almost none of them.
 ambiguous_gap = 10
+
+[still]
+# A card is still when its corners move less than still_px (pixels of the detect_width image)
+# over still_frames frames in a row; then it is matched once.
+still_px = 3.0
+still_frames = 3
+# The mat is empty when less than this share of the frame differs from the mat colour for
+# empty_frames frames in a row; the next card is matched only after the mat was seen empty.
+empty_fraction = 0.01
+empty_frames = 3
+
+[keys]
+# Numpad key map: browser event.code = action. Codes do not depend on NumLock. Check what your
+# keypad sends in the station's key-test panel (settings). Actions: digit:0..digit:9, confirm,
+# next (next candidate), foil (switch this card's finish), undo, aside (set aside), clear (typed
+# quantity), backspace (last digit), search (open/close search), cancel (close search, or
+# discard the card on screen); "none" removes a default key.
+Numpad0 = "digit:0"
+Numpad1 = "digit:1"
+Numpad2 = "digit:2"
+Numpad3 = "digit:3"
+Numpad4 = "digit:4"
+Numpad5 = "digit:5"
+Numpad6 = "digit:6"
+Numpad7 = "digit:7"
+Numpad8 = "digit:8"
+Numpad9 = "digit:9"
+NumpadEnter = "confirm"
+Enter = "confirm"
+NumpadMultiply = "next"
+NumpadDivide = "foil"
+NumpadSubtract = "undo"
+NumpadAdd = "aside"
+NumpadDecimal = "clear"
+Backspace = "backspace"
+Tab = "search"
+Escape = "cancel"

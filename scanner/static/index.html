@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scanning station</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header id="bar">
+  <span id="mode" class="badge">…</span>
+  <span id="title">Scanning station</span>
+  <span id="conn" class="dim">connecting…</span>
+  <span class="grow"></span>
+  <button id="btn-search" class="hidden">Search</button>
+  <button id="btn-scan" class="hidden">Scan</button>
+  <button id="btn-review" class="hidden">Review</button>
+  <button id="btn-settings">Keys</button>
+</header>
+
+<main>
+  <!-- Start: resume or new session -->
+  <section id="start" class="screen">
+    <div id="resume" class="panel hidden">
+      <h2>Open session</h2>
+      <p id="resume-text"></p>
+      <div class="row">
+        <button id="btn-resume" class="primary">Resume</button>
+        <button id="btn-close-session">Close it unlisted</button>
+      </div>
+    </div>
+    <div id="new" class="panel">
+      <h2>New session</h2>
+      <div class="row">
+        <div id="set-input" class="input big">&nbsp;</div>
+        <button id="btn-start" class="primary">Start</button>
+      </div>
+      <div id="recent-sets" class="row"></div>
+      <div id="set-keyboard" class="keyboard"></div>
+    </div>
+    <div id="starting" class="panel hidden">
+      <h2 id="starting-title">Starting…</h2>
+      <div class="progress"><div id="starting-bar"></div></div>
+      <p id="starting-text" class="dim"></p>
+      <button id="btn-starting-back" class="hidden">Back</button>
+    </div>
+  </section>
+
+  <!-- Scanning -->
+  <section id="scan" class="screen hidden">
+    <div id="left">
+      <div id="camera-box"><img id="camera" alt="camera view"><span id="phase" class="tag"></span></div>
+      <div id="totals"></div>
+      <ol id="recent"></ol>
+    </div>
+    <div id="right">
+      <div id="status-line"><span id="status" class="tag"></span><span id="gap" class="dim"></span></div>
+      <div id="best">
+        <img id="best-image" alt="">
+        <div id="best-text">
+          <div id="best-name">Place a card on the mat</div>
+          <div id="best-detail" class="dim"></div>
+          <div id="best-finish"></div>
+          <div id="best-price"></div>
+          <div id="qty-box"><span class="dim">Qty</span> <span id="qty">1</span></div>
+        </div>
+      </div>
+      <div id="candidates"></div>
+      <div id="message"></div>
+    </div>
+  </section>
+
+  <!-- Review -->
+  <section id="review" class="screen hidden">
+    <div class="row">
+      <h2 id="review-title">Review</h2>
+      <span class="grow"></span>
+      <span id="review-totals" class="dim"></span>
+      <button id="btn-review-done" class="primary">Review done</button>
+      <button id="btn-finish" class="primary hidden">Finish: write intake sheet</button>
+    </div>
+    <p id="review-flags"></p>
+    <div class="scroll">
+      <table id="review-table"><thead><tr>
+        <th>#</th><th>Card</th><th>No.</th><th>Finish</th><th>Qty</th><th>Price</th><th>Shelf order</th>
+      </tr></thead><tbody></tbody></table>
+      <h3>Set aside</h3>
+      <table id="aside-table"><thead><tr>
+        <th>#</th><th>Best guess</th><th>Reason</th><th>Qty</th>
+      </tr></thead><tbody></tbody></table>
+    </div>
+  </section>
+
+  <!-- Finished -->
+  <section id="finished" class="screen hidden">
+    <div class="panel">
+      <h2>Session finished</h2>
+      <p id="finished-text"></p>
+      <button id="btn-new-session" class="primary">New session</button>
+    </div>
+  </section>
+</main>
+
+<!-- Search overlay -->
+<div id="search" class="overlay hidden">
+  <div class="panel wide">
+    <div class="row">
+      <div id="search-input" class="input big">&nbsp;</div>
+      <button id="search-foil">Non-foil</button>
+      <button id="search-close">Close</button>
+    </div>
+    <div id="search-results"></div>
+    <div id="search-keyboard" class="keyboard"></div>
+  </div>
+</div>
+
+<!-- Entry editor -->
+<div id="editor" class="overlay hidden">
+  <div class="panel">
+    <h2 id="editor-title"></h2>
+    <div class="row"><span>Quantity</span>
+      <button data-qty="-1">−</button><span id="editor-qty" class="big"></span><button data-qty="1">+</button></div>
+    <div class="row"><span>Finish</span><button id="editor-finish"></button></div>
+    <div class="row"><span>Price</span><div id="editor-price" class="input"></div></div>
+    <div id="editor-pad" class="keyboard"></div>
+    <div class="row">
+      <button id="editor-save" class="primary">Save</button>
+      <button id="editor-printing">Change printing…</button>
+      <button id="editor-remove" class="danger">Remove</button>
+      <button id="editor-cancel">Cancel</button>
+    </div>
+    <p id="editor-error" class="warn"></p>
+  </div>
+</div>
+
+<!-- Key test -->
+<div id="settings" class="overlay hidden">
+  <div class="panel wide">
+    <h2>Key test</h2>
+    <p>Press keys on the numpad. Each shows its <code>event.code</code> and the action it is mapped to
+      (<code>[keys]</code> in <code>config/scanner.toml</code>). Keys do nothing else while this is open.</p>
+    <div id="keytest" class="big">—</div>
+    <table id="keymap"><tbody></tbody></table>
+    <button id="settings-close" class="primary">Close</button>
+  </div>
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
