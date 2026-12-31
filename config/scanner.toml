@@ -7,7 +7,10 @@ colour_bgr = [70, 130, 60]
 
 [detect]
 # The card is found on a copy of the frame scaled to this width; the warp uses the full frame.
-detect_width = 1152
+# 768 since M3a (2026-12-30): on the Pi 4 detection takes 58 ms instead of 125 ms at 1152, so the
+# camera keeps up with 10 fps; on the NEO-40 fake deck all 42 cards still matched and the corners
+# moved by about 1 px more (median 3.2 vs 2.1 px on a 2304-px frame).
+detect_width = 768
 # The card must cover this share of the frame (rejects specks and a frame-filling hand).
 min_area_fraction = 0.04
 max_area_fraction = 0.90
@@ -29,7 +32,8 @@ ambiguous_gap = 10
 [still]
 # A card is still when its corners move less than still_px (pixels of the detect_width image)
 # over still_frames frames in a row; then it is matched once.
-still_px = 3.0
+# 2.0 at detect_width 768 is the same distance on the mat as 3.0 was at 1152.
+still_px = 2.0
 still_frames = 3
 # The mat is empty when less than this share of the frame differs from the mat colour for
 # empty_frames frames in a row; the next card is matched only after the mat was seen empty.
